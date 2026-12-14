@@ -1,0 +1,338 @@
+//! The gateway core: a name → `connect` registry plus a streaming reverse proxy.
+//!
+//! Nothing here knows about Tailscale. [`serve`](crate::serve) plugs in a dialer
+//! that leaves through the embedded tailnet node; tests plug in a plain TCP
+//! dialer and exercise the same routes and proxy.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use axum::body::Body;
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{Request, Response, StatusCode, Uri};
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, put};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tracing::{info, warn};
+
+/// How long a registration survives without a heartbeat. `connect` beats every
+/// 10s, so this tolerates two missed beats plus slack.
+pub const REGISTRY_TTL: Duration = Duration::from_secs(30);
+/// How often expired registrations are swept.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// Reserved first path segment used for the internal API.
+pub const API_PREFIX: &str = "api";
+
+/// Dials a `connect` node. `serve` dials through the tailnet; tests dial TCP.
+pub trait Dialer: Clone + Send + Sync + 'static {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    fn dial(&self, addr: SocketAddr) -> impl Future<Output = Result<Self::Stream>> + Send;
+}
+
+/// Dials plain TCP. Used by `serve --local` and by tests.
+#[derive(Clone, Copy, Debug)]
+pub struct TcpDialer;
+
+impl Dialer for TcpDialer {
+    type Stream = tokio::net::TcpStream;
+
+    async fn dial(&self, addr: SocketAddr) -> Result<Self::Stream> {
+        Ok(tokio::net::TcpStream::connect(addr).await?)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    /// The `connect` node's MCP address, as seen by the registration request.
+    peer: SocketAddr,
+    last_seen: Instant,
+}
+
+/// Live `name -> connect` routes.
+#[derive(Debug, Clone, Default)]
+pub struct Registry(Arc<RwLock<HashMap<String, Entry>>>);
+
+impl Registry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record (or overwrite) a route. Returns the replaced entry, if any.
+    pub fn upsert(&self, name: &str, peer: SocketAddr) -> Option<SocketAddr> {
+        self.0
+            .write()
+            .unwrap()
+            .insert(
+                name.to_owned(),
+                Entry {
+                    peer,
+                    last_seen: Instant::now(),
+                },
+            )
+            .map(|entry| entry.peer)
+    }
+
+    pub fn remove(&self, name: &str) -> bool {
+        self.0.write().unwrap().remove(name).is_some()
+    }
+
+    /// Refresh a route's lease and return its upstream address.
+    pub fn touch(&self, name: &str) -> Option<SocketAddr> {
+        let mut guard = self.0.write().unwrap();
+        match guard.get_mut(name) {
+            Some(entry) => {
+                entry.last_seen = Instant::now();
+                Some(entry.peer)
+            }
+            None => None,
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<RouteInfo> {
+        let guard = self.0.read().unwrap();
+        let mut routes = guard
+            .iter()
+            .map(|(name, entry)| RouteInfo {
+                name: name.clone(),
+                upstream: format!("http://{}/mcp", entry.peer),
+                last_seen_secs_ago: entry.last_seen.elapsed().as_secs(),
+            })
+            .collect::<Vec<_>>();
+        routes.sort_by(|a, b| a.name.cmp(&b.name));
+        routes
+    }
+
+    /// Drop routes whose last heartbeat is older than [`REGISTRY_TTL`].
+    fn sweep(&self) -> usize {
+        let mut guard = self.0.write().unwrap();
+        let before = guard.len();
+        guard.retain(|_, entry| entry.last_seen.elapsed() < REGISTRY_TTL);
+        before - guard.len()
+    }
+
+    /// Run [`Self::sweep`] forever in the background.
+    pub fn spawn_sweeper(&self) {
+        let registry = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SWEEP_INTERVAL).await;
+                let dropped = registry.sweep();
+                if dropped > 0 {
+                    info!(dropped, "expired stale registrations");
+                }
+            }
+        });
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RouteInfo {
+    pub name: String,
+    pub upstream: String,
+    pub last_seen_secs_ago: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterRequest {
+    name: String,
+    port: u16,
+}
+
+#[derive(Clone)]
+struct AppState<D> {
+    registry: Registry,
+    dialer: D,
+}
+
+/// Connection metadata for a request arriving at the gateway.
+///
+/// `axum`'s built-in `ConnectInfo<SocketAddr>` only knows about tokio's
+/// `TcpListener`; the tailnet listener is a different type, so the peer address
+/// has to be pulled out explicitly.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerAddr(pub SocketAddr);
+
+impl Connected<SocketAddr> for PeerAddr {
+    fn connect_info(addr: SocketAddr) -> Self {
+        Self(addr)
+    }
+}
+
+impl Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>> for PeerAddr {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+impl Connected<axum::serve::IncomingStream<'_, tailscale::axum::Listener>> for PeerAddr {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tailscale::axum::Listener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+/// Build the gateway routes: `/{name}` proxies, `/api/...` administers.
+pub fn router<D: Dialer>(dialer: D, registry: Registry) -> Router {
+    Router::new()
+        .route("/api/register", put(register::<D>))
+        .route("/api/register/{name}", delete(unregister::<D>))
+        .route("/api/routes", get(routes::<D>))
+        .fallback(proxy::<D>)
+        .with_state(AppState { registry, dialer })
+}
+
+async fn register<D: Dialer>(
+    State(state): State<AppState<D>>,
+    ConnectInfo(PeerAddr(peer)): ConnectInfo<PeerAddr>,
+    Json(request): Json<RegisterRequest>,
+) -> Result<Json<RouteInfo>, (StatusCode, String)> {
+    let name = request.name.trim().to_owned();
+    if !is_valid_name(&name) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("invalid name {name:?}: use letters, digits, '-' and '_'"),
+        ));
+    }
+    if request.port == 0 {
+        return Err((StatusCode::BAD_REQUEST, "port must not be zero".to_owned()));
+    }
+
+    // Requests arrive through the gateway's socket, so `peer` is the connecting
+    // node's own address; only its port is local to that node.
+    let upstream = SocketAddr::new(peer.ip(), request.port);
+    match state.registry.upsert(&name, upstream) {
+        Some(previous) => info!(%name, %upstream, %previous, "re-registered (replacing route)"),
+        None => info!(%name, %upstream, "registered"),
+    }
+
+    Ok(Json(RouteInfo {
+        name,
+        upstream: format!("http://{upstream}/mcp"),
+        last_seen_secs_ago: 0,
+    }))
+}
+
+async fn unregister<D: Dialer>(
+    State(state): State<AppState<D>>,
+    Path(name): Path<String>,
+) -> StatusCode {
+    if state.registry.remove(&name) {
+        info!(%name, "unregistered");
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn routes<D: Dialer>(State(state): State<AppState<D>>) -> Json<Vec<RouteInfo>> {
+    Json(state.registry.snapshot())
+}
+
+/// Reverse-proxy `/{name}[/...]` to the registered upstream's `/mcp`.
+///
+/// Bodies pass through as a stream so SSE responses are not buffered, and all
+/// headers (notably `Mcp-Session-Id`) cross the proxy untouched.
+async fn proxy<D: Dialer>(
+    State(state): State<AppState<D>>,
+    request: Request<Body>,
+) -> Response<Body> {
+    let Some((name, rest)) = split_path(request.uri()) else {
+        return not_found("expected /<name>");
+    };
+    if name == API_PREFIX {
+        return not_found("unknown api route");
+    }
+
+    let Some(upstream) = state.registry.touch(&name) else {
+        return not_found(&format!("no server registered as {name:?}"));
+    };
+
+    let uri = match rest.is_empty() {
+        true => "/mcp".to_owned(),
+        false => format!("/mcp/{rest}"),
+    };
+
+    match forward(&state.dialer, upstream, request, uri).await {
+        Ok(response) => response,
+        Err(err) => {
+            warn!(%name, %upstream, %err, "upstream request failed");
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("upstream {name} failed: {err:#}"),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn forward<D: Dialer>(
+    dialer: &D,
+    upstream: SocketAddr,
+    request: Request<Body>,
+    uri: String,
+) -> Result<Response<Body>> {
+    let stream = dialer
+        .dial(upstream)
+        .await
+        .with_context(|| format!("connecting to {upstream}"))?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .context("starting http/1 client")?;
+    tokio::spawn(async move {
+        if let Err(err) = connection.await {
+            warn!(%err, "upstream connection error");
+        }
+    });
+
+    let (mut parts, body) = request.into_parts();
+    parts.uri = uri
+        .parse::<Uri>()
+        .with_context(|| format!("building upstream uri {uri}"))?;
+    parts.version = axum::http::Version::HTTP_11;
+    // The inbound connection may have been keep-alive with different framing;
+    // let hyper recompute the message framing for the upstream request.
+    parts.headers.remove(axum::http::header::CONNECTION);
+    parts.headers.remove("transfer-encoding");
+
+    let response = sender
+        .send_request(Request::from_parts(parts, body))
+        .await?;
+    let (parts, body) = response.into_parts();
+    let body = Body::new(body.map_err(std::io::Error::other).boxed());
+    Ok(Response::from_parts(parts, body))
+}
+
+/// Split `/<name>/<rest>` into its first segment and the remainder.
+fn split_path(uri: &Uri) -> Option<(String, String)> {
+    let path = uri.path().trim_start_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    let mut segments = path.splitn(2, '/');
+    let name = segments.next()?.to_owned();
+    let rest = segments.next().unwrap_or_default();
+    let rest = match uri.query() {
+        Some(query) => format!("{rest}?{query}"),
+        None => rest.to_owned(),
+    };
+    Some((name, rest))
+}
+
+pub fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != API_PREFIX
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn not_found(message: &str) -> Response<Body> {
+    (StatusCode::NOT_FOUND, message.to_owned()).into_response()
+}

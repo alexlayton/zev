@@ -1,0 +1,153 @@
+#! /usr/bin/env python3
+"""Smoke test: real `zev connect` child, real Streamable HTTP, real proxy.
+
+Layout (all on loopback, no tailnet needed):
+
+    client --HTTP--> gateway (/fake) --HTTP--> connect (/mcp) --stdio--> echo-mcp
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+BIN = "target/debug"
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+PORT = 8787
+
+
+def post(url, payload, headers=None):
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    hdrs.update(headers or {})
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=hdrs, method="POST")
+    with urllib.request.urlopen(req, timeout=10) as response:
+        return response.status, dict(response.headers), response.read()
+
+
+def get(url):
+    req = urllib.request.Request(url)
+    with urllib.request.urlopen(req, timeout=10) as response:
+        return response.status, response.read()
+
+
+def initialize(url):
+    status, headers, body = post(
+        url,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "zev-smoke", "version": "0"},
+            },
+        },
+    )
+    print(f"initialize -> {status} {body[:200]!r}")
+    assert status == 200, status
+    session = headers.get("mcp-session-id") or headers.get("Mcp-Session-Id")
+    print(f"session: {session}")
+    headers = {"mcp-session-id": session} if session else {}
+    status, _, body = post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, headers)
+    print(f"initialized -> {status}")
+    return headers
+
+
+def main():
+    connect = subprocess.Popen(
+        [
+            f"{BIN}/zev",
+            "connect",
+            "--name",
+            "fake",
+            "--server",
+            f"127.0.0.1:{PORT}",
+            "--bind",
+            "127.0.0.1",
+            "--",
+            f"{BIN}/zev-echo-mcp",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env={**os.environ, "NO_COLOR": "1"},
+    )
+
+    gateway = None
+    try:
+        # Wait for connect to report its port.
+        deadline = time.time() + 30
+        port = None
+        while time.time() < deadline and port is None:
+            line = connect.stdout.readline()
+            print(f"[connect] {ANSI.sub('', line).rstrip()}")
+            if "serving mcp" in line:
+                plain = ANSI.sub("", line)
+                port = int(re.search(r"port=(\d+)", plain).group(1))
+        assert port, "connect never started serving"
+
+        gateway = subprocess.Popen(
+            [f"{BIN}/zev", "serve", "--local", f"127.0.0.1:{PORT}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env={**os.environ, "NO_COLOR": "1"},
+        )
+        for line in gateway.stdout:
+            print(f"[gateway] {ANSI.sub('', line).rstrip()}")
+            if "serving on" in line:
+                break
+
+        # Registration happens every 10s, so the first beat may have been sent
+        # before the gateway existed. Wait for one to land.
+        deadline = time.time() + 15
+        while True:
+            status, body = get(f"http://127.0.0.1:{PORT}/api/routes")
+            if status == 200 and b"fake" in body:
+                break
+            assert time.time() < deadline, f"never registered: {body!r}"
+            time.sleep(0.5)
+        print(f"routes -> {status} {body!r}")
+
+        url = f"http://127.0.0.1:{PORT}/fake"
+        headers = initialize(url)
+        status, _, body = post(
+            url,
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            headers,
+        )
+        print(f"tools/list -> {status} {body[:300]!r}")
+        assert b"echo" in body, body
+
+        status, _, body = post(
+            url,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "echo", "arguments": {"message": "hi zev"}},
+            },
+            headers,
+        )
+        print(f"tools/call -> {status} {body[:300]!r}")
+        assert b"echo: hi zev" in body, body
+
+        print("SMOKE TEST PASSED")
+        return 0
+    finally:
+        for proc in (gateway, connect):
+            if proc:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

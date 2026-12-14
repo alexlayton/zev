@@ -1,0 +1,88 @@
+# zev
+
+> Named after Zev, the comms liaison in *Dungeon Crawler Carl*: she carries
+> messages between the crawlers and the outside world.
+
+Expose a **stdio MCP server** running on one machine as **Streamable HTTP** on
+your tailnet, at one stable hostname:
+
+```
+http://mcp.<your-tailnet>.ts.net/<name>
+```
+
+Built for the case where your AI app runs on a laptop but the MCP servers you
+need (Roblox Studio MCP, Unreal Editor MCP) are stdio processes bound to a
+Studio or Editor on another box, and you'd rather not install anything else.
+
+See [SPEC.md](SPEC.md) for the full design.
+
+## How it works
+
+Two processes, one binary:
+
+- **`zev serve`** runs on an always-on machine (a Mac mini here). It is the only
+  zev node on your tailnet: an embedded [tailscale-rs](https://crates.io/crates/tailscale)
+  node named `mcp`. It keeps an in-memory registry of connected servers and
+  reverse-proxies `/{name}` to them, streaming the body so SSE works and passing
+  `Mcp-Session-Id` through untouched.
+- **`zev connect`** runs next to the stdio server on the other machine. It uses
+  that machine's existing Tailscale install (no extra node appears on your
+  tailnet), spawns the child once, and serves Streamable HTTP over the host's
+  tailnet address. Every 10s it re-registers with `serve`, so the route survives
+  a gateway restart. Stop `connect` and the route disappears.
+
+`connect` shares **one** child process between all MCP sessions: Studio and
+Editor bridges bind fixed local ports, so a second copy would fight the first.
+
+## Usage
+
+On the always-on machine:
+
+```sh
+# First run prints a login URL; or set TS_AUTH_KEY.
+zev serve --hostname mcp
+```
+
+On the machine with the MCP server (Windows):
+
+```sh
+zev connect --name roblox -- npx -y @modelcontextprotocol/roblox-studio-server
+
+# .cmd/.bat shims work: commands run through `cmd /c` on Windows.
+# Override the discovered tailnet address or the gateway if needed:
+zev connect --name unreal --server mcp --bind 100.101.102.103 -- \
+    "C:\path\to\unreal-mcp.exe"
+```
+
+Then point your MCP client at:
+
+```
+http://mcp.<your-tailnet>.ts.net/roblox
+```
+
+`GET /api/routes` on the gateway lists live routes.
+
+`--bind` defaults to the host's tailnet IPv4 (an interface address in
+`100.64.0.0/10`). Windows will prompt once for a firewall rule for the inbound
+listener; allow it on private networks.
+
+## Development
+
+```sh
+cargo build
+cargo clippy --all-targets
+cargo test
+python3 scripts/smoke.py   # end-to-end: connect -> gateway -> HTTP client
+```
+
+`scripts/smoke.py` uses `zev serve --local 127.0.0.1:8787` (a hidden,
+tailnet-free mode) and the bundled `zev-echo-mcp` example server, so the whole
+path can be exercised on one machine without joining a tailnet.
+
+## Notes
+
+- Plain HTTP, not HTTPS: [tailscale-rs](https://github.com/tailscale/tailscale-rs)
+  has no certificate or MagicDNS support yet, and WireGuard already encrypts the
+  traffic.
+- No auth beyond tailnet membership; this is meant for a personal tailnet.
+- tailscale-rs needs Rust 1.97+.

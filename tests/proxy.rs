@@ -1,0 +1,208 @@
+//! End-to-end tests for the gateway core: registration, routing, proxying.
+
+use std::net::SocketAddr;
+
+use axum::Router;
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::post;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use zev::proxy::{self, Dialer, PeerAddr, Registry};
+
+#[derive(Clone)]
+struct TcpDialer;
+
+impl Dialer for TcpDialer {
+    type Stream = tokio::net::TcpStream;
+
+    async fn dial(&self, addr: SocketAddr) -> anyhow::Result<Self::Stream> {
+        Ok(tokio::net::TcpStream::connect(addr).await?)
+    }
+}
+
+/// Stand-in for a `connect` node: records the path it saw and echoes the body.
+async fn upstream(request: Request) -> impl IntoResponse {
+    let path = request.uri().path().to_owned();
+    let query = request.uri().query().map(str::to_owned);
+    let session = request
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = request.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+
+    let response = json!({
+        "path": path,
+        "query": query,
+        "session": session,
+        "body": body,
+    });
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        response.to_string(),
+    )
+}
+
+async fn spawn_upstream() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().fallback(post(upstream));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+async fn spawn_gateway() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = proxy::router(TcpDialer, Registry::new());
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    addr
+}
+
+async fn register(gateway: SocketAddr, name: &str, port: u16) -> StatusCode {
+    let response = reqwest::Client::new()
+        .put(format!("http://{gateway}/api/register"))
+        .json(&json!({ "name": name, "port": port }))
+        .send()
+        .await
+        .unwrap();
+    response.status()
+}
+
+async fn post_through(gateway: SocketAddr, path: &str) -> (StatusCode, Value) {
+    let response = reqwest::Client::new()
+        .post(format!("http://{gateway}{path}"))
+        .header("mcp-session-id", "abc123")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(json!({ "hello": "world" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn proxies_to_the_registered_upstream() {
+    let upstream = spawn_upstream().await;
+    let gateway = spawn_gateway().await;
+
+    let status = register(gateway, "fake", upstream.port()).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = post_through(gateway, "/fake").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["path"], json!("/mcp"));
+    assert_eq!(body["session"], json!("abc123"));
+    assert_eq!(body["body"], json!({ "hello": "world" }));
+}
+
+#[tokio::test]
+async fn preserves_subpath_and_query() {
+    let upstream = spawn_upstream().await;
+    let gateway = spawn_gateway().await;
+    register(gateway, "fake", upstream.port()).await;
+
+    let (status, body) = post_through(gateway, "/fake/extra?a=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["path"], json!("/mcp/extra"));
+    assert_eq!(body["query"], json!("a=1"));
+}
+
+#[tokio::test]
+async fn unknown_name_is_not_found() {
+    let gateway = spawn_gateway().await;
+    let (status, _) = post_through(gateway, "/nope").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn unregister_removes_the_route() {
+    let upstream = spawn_upstream().await;
+    let gateway = spawn_gateway().await;
+    register(gateway, "fake", upstream.port()).await;
+
+    let response = reqwest::Client::new()
+        .delete(format!("http://{gateway}/api/register/fake"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let (status, _) = post_through(gateway, "/fake").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn re_registering_replaces_the_route() {
+    let first = spawn_upstream().await;
+    let second = spawn_upstream().await;
+    let gateway = spawn_gateway().await;
+
+    register(gateway, "fake", first.port()).await;
+    let status = register(gateway, "fake", second.port()).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let routes: Value = reqwest::Client::new()
+        .get(format!("http://{gateway}/api/routes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let routes = routes.as_array().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["name"], json!("fake"));
+    assert_eq!(
+        routes[0]["upstream"],
+        json!(format!("http://{}/mcp", second))
+    );
+}
+
+#[tokio::test]
+async fn rejects_bad_names_and_ports() {
+    let upstream = spawn_upstream().await;
+    let gateway = spawn_gateway().await;
+
+    assert_eq!(
+        register(gateway, "api", upstream.port()).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        register(gateway, "has space", upstream.port()).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(register(gateway, "ok", 0).await, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn unreachable_upstream_is_a_bad_gateway() {
+    let gateway = spawn_gateway().await;
+    // Port 1 on loopback: reliably nothing listening.
+    register(gateway, "dead", 1).await;
+    let (status, _) = post_through(gateway, "/dead").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+}
+
+#[test]
+fn name_rules() {
+    assert!(proxy::is_valid_name("roblox"));
+    assert!(proxy::is_valid_name("unreal-5"));
+    assert!(proxy::is_valid_name("a_b"));
+    assert!(!proxy::is_valid_name(""));
+    assert!(!proxy::is_valid_name("api"));
+    assert!(!proxy::is_valid_name("a/b"));
+    assert!(!proxy::is_valid_name("has space"));
+    assert!(!proxy::is_valid_name(&"x".repeat(65)));
+}
