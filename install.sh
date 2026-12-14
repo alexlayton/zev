@@ -189,7 +189,9 @@ else
 fi
 
 binary="$tmp_dir/$package/zev$exe"
-[ -f "$binary" ] && [ ! -L "$binary" ] || die "archive zev entry is not a regular file"
+if [ ! -f "$binary" ] || [ -L "$binary" ]; then
+    die "archive zev entry is not a regular file"
+fi
 chmod 0755 "$binary"
 installed_version=$("$binary" --version) || die "downloaded zev binary could not run"
 [ "$installed_version" = "zev ${version#v}" ] || \
