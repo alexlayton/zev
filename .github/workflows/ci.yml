@@ -21,7 +21,7 @@ env:
 
 jobs:
   checks:
-    name: Checks (${{ runner.os }})
+    name: Checks (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -82,7 +82,7 @@ jobs:
         run: python3 scripts/smoke.py
 
   installer:
-    name: Installer (${{ runner.os }})
+    name: Installer (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -100,4 +100,4 @@ jobs:
       - name: Lint installer
         run: shellcheck install.sh
       - name: Check installer help
-        run: ./install.sh --help | grep -q "Install the latest zev release"
+        run: ./install.sh --help > install-help.txt && grep -q "Install the latest zev release" install-help.txt
