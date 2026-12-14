@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+
+# Cancel superseded runs on the same ref so a burst of pushes only pays for
+# the latest one. Never cancel main: every commit there should get a result.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Checks (${{ runner.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows is the deployment target for `connect`, so it gets the same
+        # format/lint/test treatment as the machines zev is developed on.
+        os: [ubuntu-22.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select stable Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-checks-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-checks-
+      - name: Check formatting
+        shell: bash
+        run: cargo fmt --all --check
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        shell: bash
+        run: cargo test --locked
+      - name: Build
+        shell: bash
+        run: cargo build --locked
+
+  smoke:
+    name: Smoke test
+    # The end-to-end script drives a real child stdio server, the rmcp
+    # Streamable HTTP server, and the gateway on loopback. It needs a POSIX
+    # python and the tailnet-free `serve --local` mode.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select stable Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-smoke-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-smoke-
+      - run: cargo build --locked
+      - name: Run end-to-end smoke test
+        run: python3 scripts/smoke.py
+
+  installer:
+    name: Installer (${{ runner.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install shellcheck
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            brew install shellcheck
+          else
+            sudo apt-get update && sudo apt-get install -y shellcheck
+          fi
+      - name: Lint installer
+        run: shellcheck install.sh
+      - name: Check installer help
+        run: ./install.sh --help | grep -q "Install the latest zev release"

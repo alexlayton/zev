@@ -34,6 +34,34 @@ Two processes, one binary:
 `connect` shares **one** child process between all MCP sessions: Studio and
 Editor bridges bind fixed local ports, so a second copy would fight the first.
 
+## Installation
+
+Prebuilt binaries come from [GitHub Releases][releases]. The installer picks the
+right archive for your platform, verifies its SHA-256 checksum, checks that the
+archive contains only expected files, and installs `zev` atomically into
+`~/.local/bin` (or `--bin-dir`). It never uses `sudo` and does not touch your
+shell configuration.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alexlayton/zev/main/install.sh | sh
+```
+
+Pin a version or choose a directory:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alexlayton/zev/main/install.sh \
+  | sh -s -- --version v0.1.0 --bin-dir /usr/local/bin
+```
+
+**Windows:** run the same script from Git Bash (it detects MINGW/MSYS/Cygwin,
+downloads the `.zip` artifact and installs `zev.exe`), or grab
+`zev-<version>-x86_64-pc-windows-msvc.zip` from the release page and put
+`zev.exe` on your `PATH`. `unzip` and `curl` are required in Git Bash; both ship
+with Git for Windows.
+
+Or build from source: `cargo install --path .` (needs Rust 1.97+ for
+tailscale-rs).
+
 ## Usage
 
 On the always-on machine:
@@ -83,6 +111,20 @@ python3 scripts/smoke.py   # end-to-end: connect -> gateway -> HTTP client
 tailnet-free mode) and the bundled `zev-echo-mcp` example server, so the whole
 path can be exercised on one machine without joining a tailnet.
 
+## Releasing
+
+Releases are cut from tags: bump `version` in `Cargo.toml`, then push a matching
+tag.
+
+```sh
+git tag v0.1.1 && git push origin v0.1.1
+```
+
+`.github/workflows/release.yml` then runs format/clippy/tests, builds archives
+for macOS arm64/x86_64, Linux x86_64/arm64 and **Windows x86_64**, smoke-tests
+each binary's `--version`, publishes `SHA256SUMS`, attests build provenance, and
+opens a **draft** release for you to review and publish.
+
 ## Notes
 
 - Plain HTTP, not HTTPS: [tailscale-rs](https://github.com/tailscale/tailscale-rs)
@@ -90,3 +132,5 @@ path can be exercised on one machine without joining a tailnet.
   traffic.
 - No auth beyond tailnet membership; this is meant for a personal tailnet.
 - tailscale-rs needs Rust 1.97+.
+
+[releases]: https://github.com/alexlayton/zev/releases
