@@ -22,6 +22,7 @@ zev serve [--hostname mcp] [--state-dir DIR] [--port 80]
 
 - Starts an **embedded tailscale-rs node** (`tailscale` crate, pure Rust) with hostname `mcp`. This is the **only** zev node on the tailnet.
 - Auth: on first run, logs an interactive login URL. Otherwise it uses `TS_AUTH_KEY`. Node state lives in `<state-dir>/tailscale.json` (default `<platform data dir>/zev`).
+- `serve` waits for a tailnet address (up to 15 min, or `ZEV_LOGIN_TIMEOUT_SECS`) before binding: tailscale-rs long-polls control for the login result, and touching the device too early kills that poll with `internal error (actor missing or shutdown)`.
 - Plain HTTP on the tailnet (WireGuard encrypts the traffic; tailscale-rs has no HTTPS certs or MagicDNS).
 - **Registry**: in memory only, `name -> (upstream SocketAddr, last_seen)`. An entry expires 30s after its last heartbeat. Registering an existing name **overwrites** it.
 - **Internal API**:

@@ -62,6 +62,10 @@ http://mcp.<your-tailnet>.ts.net/roblox
 
 `GET /api/routes` on the gateway lists live routes.
 
+On a first run `serve` prints a login URL and then waits (15 minutes by
+default, `ZEV_LOGIN_TIMEOUT_SECS` to change) for you to authorize the node in a
+browser before it starts listening. Re-runs skip that wait.
+
 `--bind` defaults to the host's tailnet IPv4 (an interface address in
 `100.64.0.0/10`). Windows will prompt once for a firewall rule for the inbound
 listener; allow it on private networks.

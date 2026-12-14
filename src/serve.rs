@@ -87,7 +87,12 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     config.client_name = Some("zev".to_owned());
 
     info!(hostname = %args.hostname, state_dir = %state_dir.display(), "starting tailnet node");
-    let device = Arc::new(Device::new(&config, tailscale::config::auth_key_from_env()).await?);
+
+    // The first run has to be authorized before anything else touches the
+    // device: tailscale-rs long-polls control for the login result from the
+    // task that created it, and a proxy or listener started too early kills
+    // that task (`internal error (actor missing or shutdown)`).
+    let mut device = Device::new(&config, tailscale::config::auth_key_from_env()).await?;
     match device.is_authorized().await {
         Ok(AuthState::Authorized) => info!("tailnet node is authorized"),
         Ok(AuthState::NotAuthorized(url)) => {
@@ -96,7 +101,11 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         Err(err) => warn!(%err, "could not query authorization state"),
     }
 
-    let ip = device.ipv4_addr().await?;
+    // The node is only usable once control has finished the registration
+    // long-poll, so wait for a real tailnet address before serving; otherwise
+    // early TCP activity trips `internal error (actor missing or shutdown)`.
+    let ip = wait_for_addr(&mut device).await?;
+    let device = Arc::new(device);
     let listener = device.tcp_listen((ip, args.port).into()).await?;
     info!(address = %listener.local_addr(), "serving on tailnet");
 
@@ -113,6 +122,45 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     .await?;
 
     Ok(())
+}
+
+/// Poll the device until it reports a tailnet address.
+///
+/// On a first run the address only appears after the user has authorized the
+/// node in a browser, which can take minutes. Bounding the wait keeps a
+/// forgotten login from hanging the process forever while still giving the
+/// browser flow plenty of room.
+async fn wait_for_addr(device: &mut Device) -> Result<std::net::Ipv4Addr> {
+    use std::time::Duration;
+
+    let timeout = std::env::var("ZEV_LOGIN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(15 * 60));
+    let deadline = std::time::Instant::now() + timeout;
+    let mut warned = false;
+
+    loop {
+        if let Ok(ip) = device.ipv4_addr().await {
+            return Ok(ip);
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "no tailnet address after {}s; run `zev serve` again once you have \
+                 authorized the node, or set ZEV_LOGIN_TIMEOUT_SECS",
+                timeout.as_secs()
+            );
+        }
+        if !warned {
+            warn!(
+                "waiting for the tailnet address; authorize this node in a browser \
+                 if you have not already"
+            );
+            warned = true;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }
 
 /// Development mode: serve the same gateway on a plain TCP socket, with no

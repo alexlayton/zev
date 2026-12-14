@@ -174,7 +174,10 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
 }
 
 fn reqwest_client() -> reqwest::Client {
+    // Keep the heartbeat snappy: a hung registration should not stall the loop
+    // for a whole minute.
     reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
@@ -213,7 +216,16 @@ impl Notifier {
     async fn register(&self) -> Result<()> {
         let url = gateway_url(&self.server, "/api/register");
         let body = json!({ "name": self.name, "port": self.port });
-        let response = self.client.put(url).json(&body).send().await?;
+        let started = std::time::Instant::now();
+        let response = self.client.put(&url).json(&body).send().await?;
+        if std::env::var_os("ZEV_TRACE_HTTP").is_some() {
+            warn!(
+                %url,
+                elapsed_ms = started.elapsed().as_millis(),
+                status = %response.status(),
+                "registration request"
+            );
+        }
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
