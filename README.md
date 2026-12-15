@@ -3,8 +3,8 @@
 > Named after Zev, the comms liaison in *Dungeon Crawler Carl*: she carries
 > messages between the crawlers and the outside world.
 
-Expose a **stdio MCP server** running on one machine as **Streamable HTTP** on
-your tailnet, over HTTPS at one stable hostname:
+Expose **stdio or HTTP MCP servers** running on one machine as **Streamable
+HTTP** on your tailnet, over HTTPS at one stable hostname:
 
 ```
 https://mcp.<your-tailnet>.ts.net/<name>
@@ -27,10 +27,11 @@ Two processes, one binary:
   host's own device name. It keeps an in-memory registry of connected servers
   and reverse-proxies `/{name}` to them, streaming the body so SSE works and
   passing `Mcp-Session-Id` through untouched.
-- **`zev connect`** runs next to the stdio server on the other machine. It uses
+- **`zev connect`** runs next to the MCP server on the other machine. It uses
   that machine's existing Tailscale install (no extra node appears on your
-  tailnet), spawns the child once, and serves Streamable HTTP over the host's
-  tailnet address. Every 10s it re-registers with `serve` over HTTPS, so the
+  tailnet), spawns the stdio child once (or, with `--url`, reverse-proxies an
+  HTTP MCP server that's already running), and serves Streamable HTTP over the
+  host's tailnet address. Every 10s it re-registers with `serve` over HTTPS, so the
   route survives a gateway restart. Stop `connect` and the route disappears.
 
 `connect` shares **one** child process between all MCP sessions: Studio and
@@ -136,6 +137,20 @@ zev connect --name unreal --server mcp.example.ts.net --bind 100.101.102.103 -- 
 `--server` defaults to `mcp`; a bare name is expanded with the tailnet's
 MagicDNS suffix (from `tailscale status`) and reached over HTTPS, since the
 certificate only covers the full name.
+
+For an MCP server that already speaks Streamable HTTP (say on
+`http://127.0.0.1:3000/mcp`), pass `--url` instead of a command. zev streams
+requests through to it untouched (sessions, SSE, server-initiated messages),
+so it can stay bound to loopback:
+
+```sh
+zev connect --name unreal --url http://127.0.0.1:3000/mcp
+```
+
+Only `http://` targets are supported; HTTPS comes from the gateway. The `Host`
+header is rewritten to the target's own (`127.0.0.1:3000`) so servers with
+DNS-rebinding protection accept it. The target doesn't have to be up yet:
+requests get a 502 until it is.
 
 Then point your MCP client at:
 

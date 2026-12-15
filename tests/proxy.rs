@@ -9,6 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use zev::passthrough::{self, Target};
 use zev::proxy::{self, Dialer, PeerAddr, PeerSource, Registry};
 
 #[derive(Clone)]
@@ -31,11 +32,17 @@ async fn upstream(request: Request) -> impl IntoResponse {
         .get("mcp-session-id")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let body = request.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
 
     let response = json!({
         "path": path,
+        "host": host,
         "query": query,
         "session": session,
         "body": body,
@@ -231,6 +238,49 @@ async fn forwarded_for_gateway_registers_the_forwarded_address() {
         route["upstream"],
         json!(format!("http://100.64.0.9:{}/mcp", upstream.port()))
     );
+}
+
+/// `connect --url`: gateway -> passthrough -> an HTTP MCP server on loopback,
+/// with the target's own path, query and `Host`.
+#[tokio::test]
+async fn passthrough_reaches_an_http_server() {
+    let upstream = spawn_upstream().await;
+    let target = Target::parse(&format!("http://{upstream}/custom?token=t")).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let connect = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, passthrough::router(target))
+            .await
+            .unwrap()
+    });
+
+    let gateway = spawn_gateway().await;
+    register(gateway, "http", connect.port()).await;
+
+    let (status, body) = post_through(gateway, "/http/extra?a=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["path"], json!("/custom/extra"));
+    assert_eq!(body["query"], json!("token=t&a=1"));
+    assert_eq!(body["host"], json!(upstream.to_string()));
+    assert_eq!(body["session"], json!("abc123"));
+    assert_eq!(body["body"], json!({ "hello": "world" }));
+}
+
+#[tokio::test]
+async fn passthrough_to_a_dead_server_is_a_bad_gateway() {
+    let target = Target::parse("http://127.0.0.1:1/mcp").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let connect = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, passthrough::router(target))
+            .await
+            .unwrap()
+    });
+    let gateway = spawn_gateway().await;
+    register(gateway, "dead", connect.port()).await;
+    let (status, _) = post_through(gateway, "/dead").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
 }
 
 #[test]

@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{HeaderMap, Request, Response, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, put};
 use axum::{Json, Router};
@@ -348,6 +348,23 @@ async fn forward<D: Dialer>(
         .dial(upstream)
         .await
         .with_context(|| format!("connecting to {upstream}"))?;
+    forward_over(stream, request, &uri, None).await
+}
+
+/// Send `request` to `uri` (a path and query) over an already-dialed
+/// connection, streaming both bodies.
+///
+/// `host`, when given, replaces the inbound `Host` header: upstream servers
+/// that guard against DNS rebinding only accept their own name.
+pub async fn forward_over<S>(
+    stream: S,
+    request: Request<Body>,
+    uri: &str,
+    host: Option<HeaderValue>,
+) -> Result<Response<Body>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .context("starting http/1 client")?;
@@ -366,6 +383,9 @@ async fn forward<D: Dialer>(
     // let hyper recompute the message framing for the upstream request.
     parts.headers.remove(axum::http::header::CONNECTION);
     parts.headers.remove("transfer-encoding");
+    if let Some(host) = host {
+        parts.headers.insert(axum::http::header::HOST, host);
+    }
 
     let response = sender
         .send_request(Request::from_parts(parts, body))

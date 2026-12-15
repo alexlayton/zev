@@ -4,6 +4,10 @@
 Layout (all on loopback, no tailnet needed):
 
     client --HTTP--> gateway (/fake) --HTTP--> connect (/mcp) --stdio--> echo-mcp
+
+and `connect --url` in front of that same Streamable HTTP endpoint:
+
+    client --HTTP--> gateway (/http) --HTTP--> connect --url --HTTP--> connect (/mcp)
 """
 
 import json
@@ -58,6 +62,43 @@ def initialize(url):
     return headers
 
 
+def exercise(url):
+    headers = initialize(url)
+    status, _, body = post(
+        url,
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        headers,
+    )
+    print(f"tools/list -> {status} {body[:300]!r}")
+    assert b"echo" in body, body
+
+    status, _, body = post(
+        url,
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "echo", "arguments": {"message": "hi zev"}},
+        },
+        headers,
+    )
+    print(f"tools/call -> {status} {body[:300]!r}")
+    assert b"echo: hi zev" in body, body
+
+
+def wait_for_route(name):
+    # Registration happens every 10s, so the first beat may have been sent
+    # before the gateway existed. Wait for one to land.
+    deadline = time.time() + 15
+    while True:
+        status, body = get(f"http://127.0.0.1:{PORT}/api/routes")
+        if status == 200 and f'"{name}"'.encode() in body:
+            break
+        assert time.time() < deadline, f"{name} never registered: {body!r}"
+        time.sleep(0.5)
+    print(f"routes -> {status} {body!r}")
+
+
 def main():
     connect = subprocess.Popen(
         [
@@ -79,6 +120,7 @@ def main():
     )
 
     gateway = None
+    passthrough = None
     try:
         # Wait for connect to report its port.
         deadline = time.time() + 30
@@ -103,44 +145,33 @@ def main():
             if "serving on" in line:
                 break
 
-        # Registration happens every 10s, so the first beat may have been sent
-        # before the gateway existed. Wait for one to land.
-        deadline = time.time() + 15
-        while True:
-            status, body = get(f"http://127.0.0.1:{PORT}/api/routes")
-            if status == 200 and b"fake" in body:
-                break
-            assert time.time() < deadline, f"never registered: {body!r}"
-            time.sleep(0.5)
-        print(f"routes -> {status} {body!r}")
-
-        url = f"http://127.0.0.1:{PORT}/fake"
-        headers = initialize(url)
-        status, _, body = post(
-            url,
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-            headers,
+        passthrough = subprocess.Popen(
+            [
+                f"{BIN}/zev",
+                "connect",
+                "--name",
+                "http",
+                "--server",
+                f"127.0.0.1:{PORT}",
+                "--bind",
+                "127.0.0.1",
+                "--url",
+                f"http://127.0.0.1:{port}/mcp",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
-        print(f"tools/list -> {status} {body[:300]!r}")
-        assert b"echo" in body, body
 
-        status, _, body = post(
-            url,
-            {
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {"name": "echo", "arguments": {"message": "hi zev"}},
-            },
-            headers,
-        )
-        print(f"tools/call -> {status} {body[:300]!r}")
-        assert b"echo: hi zev" in body, body
+        wait_for_route("fake")
+        exercise(f"http://127.0.0.1:{PORT}/fake")
+
+        wait_for_route("http")
+        exercise(f"http://127.0.0.1:{PORT}/http")
 
         print("SMOKE TEST PASSED")
         return 0
     finally:
-        for proc in (gateway, connect):
+        for proc in (passthrough, gateway, connect):
             if proc:
                 proc.terminate()
                 try:

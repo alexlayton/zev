@@ -1,4 +1,5 @@
-//! `zev connect`: spawn a stdio MCP server and publish it through a gateway.
+//! `zev connect`: publish an MCP server through a gateway, either a stdio
+//! server it spawns or (`--url`) an HTTP server that is already running.
 //!
 //! No embedded Tailscale node here: `connect` uses the host's existing
 //! Tailscale install, so the gateway stays the only zev machine on the tailnet.
@@ -29,11 +30,14 @@ use tracing::{info, warn};
 use crate::ConnectArgs;
 use crate::net::tailnet_ipv4;
 use crate::tailscale_cli::TailscaleCli;
+use zev::passthrough::{self, Target};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 pub async fn run(args: ConnectArgs) -> Result<()> {
     validate_name(&args.name)?;
+    // Check the target first, so a bad `--url` fails before anything else.
+    let target = args.url.as_deref().map(Target::parse).transpose()?;
     // Resolve the gateway before spawning anything, so a bad `--server` fails
     // fast instead of after the child is up.
     let gateway = resolve_gateway(&args.server).await?;
@@ -44,6 +48,43 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
         None => IpAddr::V4(tailnet_ipv4()?),
     };
 
+    match target {
+        Some(target) => run_http(args, gateway, ip, target).await,
+        None => run_stdio(args, gateway, ip).await,
+    }
+}
+
+/// `--url`: stream `/mcp` through to an existing HTTP MCP server.
+async fn run_http(args: ConnectArgs, gateway: String, ip: IpAddr, target: Target) -> Result<()> {
+    // The server may well start after us (an editor plugin, say), so an
+    // unreachable target is only worth a warning: requests get a 502 until it
+    // is up.
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(target.addr()),
+    )
+    .await
+    {
+        Ok(Ok(_)) => info!(%target, "http mcp server reachable"),
+        Ok(Err(err)) => warn!(%target, %err, "http mcp server not reachable yet"),
+        Err(_) => warn!(%target, "http mcp server not reachable yet (timed out)"),
+    }
+
+    let app = passthrough::router(target);
+    let cancellation = CancellationToken::new();
+    publish(
+        &args,
+        gateway,
+        ip,
+        app,
+        cancellation,
+        std::future::pending(),
+    )
+    .await
+}
+
+/// Spawn the stdio child and serve it as Streamable HTTP.
+async fn run_stdio(args: ConnectArgs, gateway: String, ip: IpAddr) -> Result<()> {
     let (program, rest) = args
         .command
         .split_first()
@@ -107,12 +148,6 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
         info,
     };
 
-    let listener = tokio::net::TcpListener::bind((ip, 0))
-        .await
-        .with_context(|| format!("binding {ip}"))?;
-    let port = listener.local_addr()?.port();
-    info!(%ip, port, name = %args.name, "serving mcp");
-
     let cancellation = CancellationToken::new();
     let service: StreamableHttpService<_, LocalSessionManager> = StreamableHttpService::new(
         move || Ok(handler.clone()),
@@ -123,8 +158,31 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
             .with_allowed_hosts(std::iter::empty::<String>())
             .with_cancellation_token(cancellation.child_token()),
     );
+    let app = Router::new().route_service(passthrough::MCP_PATH, service);
 
-    let app = Router::new().route_service("/mcp", service);
+    let stopped = async move {
+        let result = running.waiting().await;
+        format!("stdio mcp server stopped: {result:?}")
+    };
+    publish(&args, gateway, ip, app, cancellation, stopped).await
+}
+
+/// Serve `app` on `ip`, keep it registered with the gateway, and shut down on
+/// Ctrl-C (`Ok`) or when `stopped` resolves (an error with its reason).
+async fn publish(
+    args: &ConnectArgs,
+    gateway: String,
+    ip: IpAddr,
+    app: Router,
+    cancellation: CancellationToken,
+    stopped: impl Future<Output = String>,
+) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind((ip, 0))
+        .await
+        .with_context(|| format!("binding {ip}"))?;
+    let port = listener.local_addr()?.port();
+    info!(%ip, port, name = %args.name, "serving mcp");
+
     let server_task = tokio::spawn({
         let cancellation = cancellation.clone();
         async move {
@@ -157,14 +215,12 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
         }
     });
 
-    let waiting = running.waiting();
-    tokio::pin!(waiting);
     let reason = tokio::select! {
         _ = signal::ctrl_c() => {
             info!("shutting down");
             None
         }
-        result = &mut waiting => Some(format!("stdio mcp server stopped: {result:?}")),
+        reason = stopped => Some(reason),
     };
 
     heartbeat.abort();

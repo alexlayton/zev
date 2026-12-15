@@ -83,6 +83,7 @@ one machine; `connect --bind 127.0.0.1` is its counterpart. Hidden from
 
 ```
 zev connect --name <name> [--server mcp] [--bind <ip>] -- <cmd> [args...]
+zev connect --name <name> [--server mcp] [--bind <ip>] --url http://127.0.0.1:PORT/mcp
 ```
 
 - **No embedded tailnet node.** It uses the host's existing Tailscale install, so only `mcp` is visible on the tailnet.
@@ -97,6 +98,16 @@ zev connect --name <name> [--server mcp] [--bind <ip>] -- <cmd> [args...]
 - Uses rmcp to initialize the child over stdio as an MCP client, then serves an rmcp **Streamable HTTP** server at `http://<bind>:<port>/mcp`.
   - Each HTTP session gets a handler that forwards to the shared child peer: tools, resources, resource templates, prompts, completion.
   - Server info and capabilities mirror the child's initialize result.
+- **`--url` (HTTP passthrough)**: instead of spawning a child, serve
+  `/mcp[/rest]` as a streaming reverse proxy to an existing Streamable HTTP MCP
+  server, typically bound to loopback (`<url path>[/rest]`, queries merged).
+  - No MCP parsing: sessions, SSE and server-initiated messages pass through.
+  - `Host` is rewritten to the target's authority, for servers with
+    DNS-rebinding protection. Other headers are untouched.
+  - `http://` only (the gateway terminates HTTPS); no credentials in the URL.
+  - An unreachable target at startup is a warning, not an error (it may start
+    later); requests get 502 until it's up. `connect` runs until Ctrl-C.
+  - The gateway can't tell the two modes apart: both register a port and serve `/mcp`.
 - Heartbeat: `PUT <gateway>/api/register` every 10s. This survives server restarts.
 - Ctrl-C: `DELETE /api/register/{name}` (best effort), kill the child, exit 0. If the child exits or crashes, zev exits non-zero.
 - Foreground only. No daemon mode.
@@ -116,7 +127,6 @@ zev connect --name <name> [--server mcp] [--bind <ip>] -- <cmd> [args...]
 
 ## Future
 
-- `zev connect --name unreal --url http://localhost:PORT/mcp`: HTTP passthrough mode, in case Epic's built-in Unreal MCP is HTTP rather than stdio.
 - Reverse-tunnel mode (connect dials out) if Windows Firewall inbound rules become a problem.
 
 ## Platforms
@@ -133,6 +143,7 @@ zev connect --name <name> [--server mcp] [--bind <ip>] -- <cmd> [args...]
    headers are unavailable on the dev machine).
 3. `python3 scripts/smoke.py`: real `zev connect` (child process + stdio + rmcp
    Streamable HTTP) behind `zev serve --local`, driven with `initialize`,
-   `notifications/initialized`, `tools/list` and `tools/call`.
+   `notifications/initialized`, `tools/list` and `tools/call`; then the same
+   again through a `connect --url` pointed at that `connect`'s `/mcp`.
 4. Real run: serve on the (tagged) Mac mini, connect on rig with Roblox Studio
    MCP, client from the dev machine over `https://mcp.<tailnet>.ts.net/<name>`.

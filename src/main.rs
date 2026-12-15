@@ -6,9 +6,10 @@
 //!   MCP servers and reverse-proxies `/{name}` to them, published over HTTPS as
 //!   the Tailscale Service `svc:mcp` (or, with `--embedded`, over plain HTTP
 //!   from an embedded tailnet node).
-//! * [`connect`] runs next to the stdio MCP server. It spawns the child, speaks
-//!   stdio MCP to it, and serves Streamable HTTP over the host's own Tailscale
-//!   address, registering itself with `serve`.
+//! * [`connect`] runs next to the MCP server. It spawns a stdio child and
+//!   speaks stdio MCP to it (or, with `--url`, streams to an existing HTTP MCP
+//!   server), serves Streamable HTTP over the host's own Tailscale address, and
+//!   registers itself with `serve`.
 
 mod connect;
 mod net;
@@ -35,7 +36,8 @@ struct Cli {
 enum Command {
     /// Run the tailnet gateway that proxies `/{name}` to connected MCP servers.
     Serve(ServeArgs),
-    /// Spawn a stdio MCP server and register it with a `zev serve` gateway.
+    /// Publish a stdio MCP server (spawned from a command) or an existing HTTP
+    /// MCP server (`--url`) through a `zev serve` gateway.
     Connect(ConnectArgs),
 }
 
@@ -76,8 +78,13 @@ struct ConnectArgs {
     /// Address to serve MCP on. Defaults to this host's tailnet IPv4.
     #[arg(long)]
     bind: Option<std::net::IpAddr>,
+    /// Publish an existing Streamable HTTP MCP server instead of spawning one,
+    /// e.g. `--url http://127.0.0.1:3000/mcp`. Requests are streamed through
+    /// untouched (apart from `Host`), so it may listen on loopback only.
+    #[arg(long, conflicts_with = "command", required_unless_present = "command")]
+    url: Option<String>,
     /// The stdio MCP server to spawn, e.g. `-- npx -y some-mcp-server`.
-    #[arg(trailing_var_arg = true, required = true)]
+    #[arg(trailing_var_arg = true, required_unless_present = "url")]
     command: Vec<String>,
 }
 
