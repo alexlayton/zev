@@ -24,12 +24,18 @@ use tracing::{info, warn};
 
 use crate::ServeArgs;
 use crate::proxy::{self, Dialer, PeerAddr, PeerSource, Registry};
+use crate::setup::{self, Gateway};
 use crate::tailscale_cli::{self, TailscaleCli};
 
 /// Default loopback port for the Service backend.
 const DEFAULT_SERVICE_PORT: u16 = 8788;
 /// Default tailnet port for the embedded node.
 const DEFAULT_EMBEDDED_PORT: u16 = 80;
+/// How often to re-check whether the Service is live.
+const SERVICE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a fresh advertisement may take to go live before zev explains
+/// what's probably missing.
+const SERVICE_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Dials `connect` nodes through the embedded tailnet device.
 #[derive(Clone)]
@@ -112,14 +118,18 @@ async fn run_service(args: ServeArgs) -> Result<()> {
 
     let cli = TailscaleCli::locate()?;
     let status = cli.status().await?;
-    let problems = status.service_host_problems();
-    if !problems.is_empty() {
-        anyhow::bail!(
-            "this host can't publish {service} yet:\n  - {}\n\
-             See the README for the one-time tailnet setup, or run `zev serve --embedded` \
-             for the plain-HTTP gateway.",
-            problems.join("\n  - ")
-        );
+    let tag = status
+        .first_tag()
+        .unwrap_or(setup::SUGGESTED_TAG)
+        .to_owned();
+    let host_name = status.host_name().map(str::to_owned);
+    let gateway = Gateway {
+        name: &name,
+        host_name: host_name.as_deref(),
+        tag: &tag,
+    };
+    if let Some(guide) = setup::preflight_guide(status.readiness(), gateway) {
+        anyhow::bail!(guide);
     }
 
     // Loopback only: requests are trusted to come from `tailscale serve`, which
@@ -131,12 +141,17 @@ async fn run_service(args: ServeArgs) -> Result<()> {
     info!(address = %addr, "gateway backend listening");
 
     cli.serve_service(&service, port).await?;
-    match status.magic_dns_suffix() {
-        Some(suffix) => {
-            info!(%service, url = %format!("https://{name}.{suffix}/"), "serving as tailscale service")
-        }
-        None => info!(%service, "serving as tailscale service"),
-    }
+    let url = match status.magic_dns_suffix() {
+        Some(suffix) => format!("https://{name}.{suffix}/"),
+        None => format!("https://{name}/"),
+    };
+    let monitor = tokio::spawn(monitor_service(
+        cli.clone(),
+        name.clone(),
+        url,
+        host_name.clone(),
+        tag.clone(),
+    ));
 
     let registry = Registry::new();
     registry.spawn_sweeper();
@@ -150,6 +165,7 @@ async fn run_service(args: ServeArgs) -> Result<()> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await;
+    monitor.abort();
 
     // Stop advertising so clients aren't routed to a dead backend while zev is
     // down; the next start re-advertises.
@@ -160,6 +176,55 @@ async fn run_service(args: ServeArgs) -> Result<()> {
 
     served?;
     Ok(())
+}
+
+/// Watch whether control has made this host live for the Service, logging
+/// when it goes live (or stops being live) and explaining the likely missing
+/// admin-console steps if it doesn't go live after [`SERVICE_GRACE`].
+///
+/// Being live is read from the node's `service-host` capability, the same
+/// signal `tailscale serve` uses for its "approval required" message. It can't
+/// tell an undefined Service from an unapproved host, so the guide covers both.
+async fn monitor_service(
+    cli: TailscaleCli,
+    name: String,
+    url: String,
+    host_name: Option<String>,
+    tag: String,
+) {
+    let service = format!("svc:{name}");
+    let gateway = Gateway {
+        name: &name,
+        host_name: host_name.as_deref(),
+        tag: &tag,
+    };
+    let started = std::time::Instant::now();
+    let mut live = false;
+    let mut explained = false;
+
+    loop {
+        match cli.status().await {
+            Ok(status) => match status.service_addrs(&service) {
+                Some(addrs) if !live => {
+                    info!(%service, %url, addrs = %addrs.join(", "), "tailscale service is live");
+                    live = true;
+                }
+                Some(_) => {}
+                None if live => {
+                    warn!(%service, "tailscale service is no longer live on this host");
+                    live = false;
+                    explained = false;
+                }
+                None if !explained && started.elapsed() >= SERVICE_GRACE => {
+                    warn!("{}", setup::pending_service_guide(gateway));
+                    explained = true;
+                }
+                None => {}
+            },
+            Err(err) => warn!(%err, "could not check tailscale service status"),
+        }
+        tokio::time::sleep(SERVICE_POLL_INTERVAL).await;
+    }
 }
 
 /// Legacy mode: an embedded tailscale-rs node serving plain HTTP.

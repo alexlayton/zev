@@ -27,14 +27,20 @@ mode leans on the host's own Tailscale install:
 
 - Preflight via `tailscale status --json`: backend running, this node is
   **tagged** (Service hosts can't be user-owned), MagicDNS on, HTTPS
-  certificates enabled (`CertDomains` non-empty). All problems are reported at
-  once.
+  certificates enabled (`CertDomains` non-empty). If anything is missing, zev
+  exits with a numbered setup guide covering those steps plus the control-side
+  ones it can't check yet (define, approve, grant). zev never edits the tailnet
+  itself; that would need an API key and policy-file writes.
 - Binds `127.0.0.1:<port>` (default 8788), then runs
   `tailscale serve --service=svc:<hostname> --https=443 --yes http://127.0.0.1:<port>`.
   This is idempotent, persists across reboots, and (re-)advertises the host.
   `tailscaled` terminates TLS for `<hostname>.<tailnet>.ts.net` and reverse-proxies
   to zev (Go's reverse proxy flushes `text/event-stream` immediately, so SSE
   streams).
+- Watches the node's `service-host` capability (the signal `tailscale serve`
+  uses for "approval required"): logs when `svc:<hostname>` goes live or drops,
+  and after 15s of not being live prints how to define the Service or approve
+  the host. Undefined and unapproved look the same locally, so both are listed.
 - Registrations take the caller from `X-Forwarded-For`, which `tailscale serve`
   **sets** (overwrites) to the tailnet source address. This is only trustworthy
   because zev listens on loopback.

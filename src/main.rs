@@ -13,6 +13,7 @@
 mod connect;
 mod net;
 mod serve;
+mod setup;
 mod tailscale_cli;
 
 use std::path::PathBuf;

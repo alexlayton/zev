@@ -6,6 +6,7 @@
 //! `<name>.<tailnet>.ts.net` and proxies to zev on loopback. `connect` uses the
 //! same CLI to learn the tailnet's MagicDNS suffix.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -158,8 +159,13 @@ pub struct Status {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct SelfNode {
+    #[serde(rename = "HostName", default)]
+    pub host_name: String,
     #[serde(rename = "Tags", default)]
     pub tags: Option<Vec<String>>,
+    /// Node capabilities granted by control. Values may be `null`.
+    #[serde(rename = "CapMap", default)]
+    pub cap_map: Option<HashMap<String, Option<Vec<serde_json::Value>>>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -168,6 +174,26 @@ pub struct Tailnet {
     pub magic_dns_suffix: String,
     #[serde(rename = "MagicDNSEnabled", default)]
     pub magic_dns_enabled: bool,
+}
+
+/// Capability control grants a node for each Service it is an approved host
+/// of: `[{"svc:name": ["100.x.y.z", "fd7a:..."]}]`. `tailscale serve` reads the
+/// same entry to decide whether to print "approval from an admin is required".
+const SERVICE_HOST_CAP: &str = "service-host";
+
+/// What this host has (and lacks) to publish a Tailscale Service over HTTPS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostReadiness {
+    pub running: bool,
+    pub tagged: bool,
+    pub magic_dns: bool,
+    pub https: bool,
+}
+
+impl HostReadiness {
+    pub fn is_ready(&self) -> bool {
+        self.running && self.tagged && self.magic_dns && self.https
+    }
 }
 
 impl Status {
@@ -183,52 +209,68 @@ impl Status {
         (!suffix.is_empty()).then_some(suffix)
     }
 
-    /// Everything stopping this node from hosting a Tailscale Service over
-    /// HTTPS. `tailscale serve` catches most of these too, but one at a time
-    /// and with less context, so collect them up front.
-    pub fn service_host_problems(&self) -> Vec<String> {
-        let mut problems = Vec::new();
-        if self.backend_state != "Running" {
-            problems.push(format!(
-                "Tailscale is not running on this host (state: {:?}); run `tailscale up`",
-                self.backend_state
-            ));
-            return problems;
-        }
+    /// This device's name, as shown in the admin console.
+    pub fn host_name(&self) -> Option<&str> {
+        self.self_node
+            .as_ref()
+            .map(|node| node.host_name.as_str())
+            .filter(|name| !name.is_empty())
+    }
 
-        let tagged = self
+    /// The first ACL tag on this device, if it has any.
+    pub fn first_tag(&self) -> Option<&str> {
+        self.self_node
+            .as_ref()?
+            .tags
+            .as_ref()?
+            .first()
+            .map(String::as_str)
+    }
+
+    /// The local prerequisites for hosting a Service. `tailscale serve` checks
+    /// some of these too, but one at a time and with less context, so zev
+    /// checks them all up front. Whether the Service is defined, approved and
+    /// granted can only be seen from control; see [`Self::service_addrs`].
+    pub fn readiness(&self) -> HostReadiness {
+        HostReadiness {
+            running: self.backend_state == "Running",
+            tagged: self
+                .self_node
+                .as_ref()
+                .and_then(|node| node.tags.as_ref())
+                .is_some_and(|tags| !tags.is_empty()),
+            magic_dns: self
+                .current_tailnet
+                .as_ref()
+                .is_some_and(|tailnet| tailnet.magic_dns_enabled),
+            https: self
+                .cert_domains
+                .as_ref()
+                .is_some_and(|domains| !domains.is_empty()),
+        }
+    }
+
+    /// The Service's tailnet addresses, once control has accepted this node
+    /// as an approved host of `service` (`svc:<name>`). `None` means the
+    /// Service is not defined, the host is awaiting approval, or the
+    /// advertisement hasn't reached control yet.
+    pub fn service_addrs(&self, service: &str) -> Option<Vec<String>> {
+        let mappings = self
             .self_node
-            .as_ref()
-            .and_then(|node| node.tags.as_ref())
-            .is_some_and(|tags| !tags.is_empty());
-        if !tagged {
-            problems.push(
-                "this node is not tagged; Service hosts must use a tag identity, e.g. \
-                 `tailscale up --advertise-tags=tag:mcp-host` (the tag needs a tagOwners entry)"
-                    .to_owned(),
-            );
-        }
-
-        let magic_dns = self
-            .current_tailnet
-            .as_ref()
-            .is_some_and(|tailnet| tailnet.magic_dns_enabled);
-        if !magic_dns {
-            problems.push("MagicDNS is not enabled for this tailnet".to_owned());
-        }
-
-        let https = self
-            .cert_domains
-            .as_ref()
-            .is_some_and(|domains| !domains.is_empty());
-        if !https {
-            problems.push(
-                "HTTPS certificates are not enabled for this tailnet (admin console → DNS → \
-                 HTTPS Certificates)"
-                    .to_owned(),
-            );
-        }
-        problems
+            .as_ref()?
+            .cap_map
+            .as_ref()?
+            .get(SERVICE_HOST_CAP)?
+            .as_ref()?;
+        mappings.iter().find_map(|mapping| {
+            let addrs = mapping.get(service)?.as_array()?;
+            Some(
+                addrs
+                    .iter()
+                    .filter_map(|addr| addr.as_str().map(str::to_owned))
+                    .collect(),
+            )
+        })
     }
 }
 
@@ -250,7 +292,11 @@ mod tests {
 
     const READY: &str = r#"{
         "BackendState": "Running",
-        "Self": { "DNSName": "mini.tail1234.ts.net.", "Tags": ["tag:mcp-host"] },
+        "Self": {
+            "HostName": "mini",
+            "Tags": ["tag:mcp-host"],
+            "CapMap": { "https": null }
+        },
         "CertDomains": ["mini.tail1234.ts.net"],
         "MagicDNSSuffix": "tail1234.ts.net",
         "CurrentTailnet": {
@@ -261,10 +307,11 @@ mod tests {
     }"#;
 
     #[test]
-    fn ready_host_has_no_problems() {
+    fn ready_host() {
         let status: Status = serde_json::from_str(READY).unwrap();
-        assert!(status.service_host_problems().is_empty());
+        assert!(status.readiness().is_ready());
         assert_eq!(status.magic_dns_suffix(), Some("tail1234.ts.net"));
+        assert_eq!(status.host_name(), Some("mini"));
     }
 
     #[test]
@@ -272,23 +319,53 @@ mod tests {
         let status: Status = serde_json::from_str(
             r#"{
                 "BackendState": "Running",
-                "Self": { "DNSName": "mini.tail1234.ts.net.", "Tags": null },
+                "Self": { "HostName": "mini", "Tags": null, "CapMap": null },
                 "CertDomains": null,
                 "CurrentTailnet": { "MagicDNSSuffix": "", "MagicDNSEnabled": false }
             }"#,
         )
         .unwrap();
-        let problems = status.service_host_problems();
-        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert_eq!(
+            status.readiness(),
+            HostReadiness {
+                running: true,
+                tagged: false,
+                magic_dns: false,
+                https: false,
+            }
+        );
         assert_eq!(status.magic_dns_suffix(), None);
     }
 
     #[test]
-    fn stopped_backend_short_circuits() {
+    fn stopped_backend_is_not_ready() {
         let status: Status = serde_json::from_str(r#"{ "BackendState": "Stopped" }"#).unwrap();
-        let problems = status.service_host_problems();
-        assert_eq!(problems.len(), 1);
-        assert!(problems[0].contains("not running"));
+        assert!(!status.readiness().running);
+        assert!(!status.readiness().is_ready());
+    }
+
+    #[test]
+    fn service_addrs_come_from_the_service_host_cap() {
+        let status: Status = serde_json::from_str(
+            r#"{
+                "Self": { "CapMap": {
+                    "https": null,
+                    "service-host": [{ "svc:mcp": ["100.100.1.1", "fd7a:115c:a1e0::1"] }]
+                } }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            status.service_addrs("svc:mcp"),
+            Some(vec![
+                "100.100.1.1".to_owned(),
+                "fd7a:115c:a1e0::1".to_owned()
+            ])
+        );
+        assert_eq!(status.service_addrs("svc:other"), None);
+
+        let pending: Status = serde_json::from_str(READY).unwrap();
+        assert_eq!(pending.service_addrs("svc:mcp"), None);
     }
 
     #[test]

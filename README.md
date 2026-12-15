@@ -103,8 +103,10 @@ Tailscale Services need a little admin setup before `zev serve` can host one:
    [Machines list](https://login.tailscale.com/admin/machines), remove it so the
    name is free for the Service.
 
-`zev serve` checks the tag, MagicDNS and HTTPS before it starts and says what's
-missing. Clients need Tailscale 1.94+ (or `--accept-routes` on older Linux) to
+You don't need to memorise this: `zev serve` checks the tag, MagicDNS and HTTPS
+before it starts and prints exactly the missing steps (with the policy snippets
+filled in). Once running it watches whether `svc:mcp` actually goes live, and if
+it doesn't within ~15s, explains how to define the Service or approve the host. Clients need Tailscale 1.94+ (or `--accept-routes` on older Linux) to
 reach Services.
 
 ## Usage
