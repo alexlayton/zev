@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use zev::proxy::{self, Dialer, PeerAddr, Registry};
+use zev::proxy::{self, Dialer, PeerAddr, PeerSource, Registry};
 
 #[derive(Clone)]
 struct TcpDialer;
@@ -55,9 +55,13 @@ async fn spawn_upstream() -> SocketAddr {
 }
 
 async fn spawn_gateway() -> SocketAddr {
+    spawn_gateway_with(PeerSource::Socket).await
+}
+
+async fn spawn_gateway_with(peer_source: PeerSource) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = proxy::router(TcpDialer, Registry::new());
+    let app = proxy::router_with_peer_source(TcpDialer, Registry::new(), peer_source);
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -193,6 +197,40 @@ async fn unreachable_upstream_is_a_bad_gateway() {
     register(gateway, "dead", 1).await;
     let (status, _) = post_through(gateway, "/dead").await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
+}
+
+/// Behind `tailscale serve` every request comes from loopback, so the upstream
+/// address has to come from `X-Forwarded-For` instead.
+#[tokio::test]
+async fn forwarded_for_gateway_registers_the_forwarded_address() {
+    let upstream = spawn_upstream().await;
+    let gateway = spawn_gateway_with(PeerSource::ForwardedFor).await;
+
+    let register_from = |forwarded: Option<&str>| {
+        let mut request = reqwest::Client::new()
+            .put(format!("http://{gateway}/api/register"))
+            .json(&json!({ "name": "fake", "port": upstream.port() }));
+        if let Some(forwarded) = forwarded {
+            request = request.header("x-forwarded-for", forwarded);
+        }
+        request.send()
+    };
+
+    let missing = register_from(None).await.unwrap();
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+
+    let response = register_from(Some("127.0.0.1")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (status, body) = post_through(gateway, "/fake").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["path"], json!("/mcp"));
+
+    let response = register_from(Some("100.64.0.9")).await.unwrap();
+    let route: Value = response.json().await.unwrap();
+    assert_eq!(
+        route["upstream"],
+        json!(format!("http://100.64.0.9:{}/mcp", upstream.port()))
+    );
 }
 
 #[test]

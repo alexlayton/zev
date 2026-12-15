@@ -1,11 +1,12 @@
 //! The gateway core: a name → `connect` registry plus a streaming reverse proxy.
 //!
-//! Nothing here knows about Tailscale. [`serve`](crate::serve) plugs in a dialer
-//! that leaves through the embedded tailnet node; tests plug in a plain TCP
-//! dialer and exercise the same routes and proxy.
+//! Nothing here knows about Tailscale. `serve` plugs in a dialer (through the
+//! embedded tailnet node, or the host's own network stack) and says where the
+//! registering node's address comes from; tests plug in a plain TCP dialer and
+//! exercise the same routes and proxy.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{Request, Response, StatusCode, Uri};
+use axum::http::{HeaderMap, Request, Response, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, put};
 use axum::{Json, Router};
@@ -147,10 +148,29 @@ struct RegisterRequest {
     port: u16,
 }
 
+/// Where the gateway learns a registering `connect` node's tailnet address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeerSource {
+    /// The TCP peer of the registration request. Right when `connect` talks to
+    /// the gateway directly (embedded node, `--local`).
+    #[default]
+    Socket,
+    /// The `X-Forwarded-For` header set by a trusted reverse proxy in front of
+    /// the gateway, i.e. `tailscale serve`. Every request then arrives from
+    /// loopback, so the socket peer says nothing about the caller.
+    ///
+    /// Only sound when the gateway listens on loopback: `tailscale serve`
+    /// overwrites (rather than appends to) the header, so a value it forwarded
+    /// cannot have been spoofed by the tailnet client, but anyone able to reach
+    /// the listener directly could set it.
+    ForwardedFor,
+}
+
 #[derive(Clone)]
 struct AppState<D> {
     registry: Registry,
     dialer: D,
+    peer_source: PeerSource,
 }
 
 /// Connection metadata for a request arriving at the gateway.
@@ -180,18 +200,63 @@ impl Connected<axum::serve::IncomingStream<'_, tailscale::axum::Listener>> for P
 }
 
 /// Build the gateway routes: `/{name}` proxies, `/api/...` administers.
+///
+/// Registrations take the caller's address from the socket; see
+/// [`router_with_peer_source`] for a gateway behind a reverse proxy.
 pub fn router<D: Dialer>(dialer: D, registry: Registry) -> Router {
+    router_with_peer_source(dialer, registry, PeerSource::Socket)
+}
+
+/// [`router`], choosing where registering nodes' addresses come from.
+pub fn router_with_peer_source<D: Dialer>(
+    dialer: D,
+    registry: Registry,
+    peer_source: PeerSource,
+) -> Router {
     Router::new()
         .route("/api/register", put(register::<D>))
         .route("/api/register/{name}", delete(unregister::<D>))
         .route("/api/routes", get(routes::<D>))
         .fallback(proxy::<D>)
-        .with_state(AppState { registry, dialer })
+        .with_state(AppState {
+            registry,
+            dialer,
+            peer_source,
+        })
+}
+
+/// Work out the registering node's IP address.
+///
+/// With [`PeerSource::ForwardedFor`] the last `X-Forwarded-For` entry wins: it
+/// is the one added by the proxy nearest to us, which is the only one we trust.
+pub fn resolve_peer_ip(
+    source: PeerSource,
+    socket_peer: SocketAddr,
+    headers: &HeaderMap,
+) -> Result<IpAddr, String> {
+    match source {
+        PeerSource::Socket => Ok(socket_peer.ip()),
+        PeerSource::ForwardedFor => {
+            let value = headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .next_back()
+                .ok_or_else(|| {
+                    "missing X-Forwarded-For; register through `tailscale serve`".to_owned()
+                })?
+                .to_str()
+                .map_err(|_| "X-Forwarded-For is not valid text".to_owned())?;
+            let last = value.rsplit(',').next().unwrap_or_default().trim();
+            last.parse::<IpAddr>()
+                .map_err(|_| format!("X-Forwarded-For {last:?} is not an IP address"))
+        }
+    }
 }
 
 async fn register<D: Dialer>(
     State(state): State<AppState<D>>,
     ConnectInfo(PeerAddr(peer)): ConnectInfo<PeerAddr>,
+    headers: HeaderMap,
     Json(request): Json<RegisterRequest>,
 ) -> Result<Json<RouteInfo>, (StatusCode, String)> {
     let name = request.name.trim().to_owned();
@@ -205,9 +270,11 @@ async fn register<D: Dialer>(
         return Err((StatusCode::BAD_REQUEST, "port must not be zero".to_owned()));
     }
 
-    // Requests arrive through the gateway's socket, so `peer` is the connecting
-    // node's own address; only its port is local to that node.
-    let upstream = SocketAddr::new(peer.ip(), request.port);
+    // The connecting node's own address (from the socket, or from the proxy in
+    // front of us); only the port is local to that node.
+    let ip = resolve_peer_ip(state.peer_source, peer, &headers)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let upstream = SocketAddr::new(ip, request.port);
     match state.registry.upsert(&name, upstream) {
         Some(previous) => info!(%name, %upstream, %previous, "re-registered (replacing route)"),
         None => info!(%name, %upstream, "registered"),
@@ -335,4 +402,48 @@ pub fn is_valid_name(name: &str) -> bool {
 
 fn not_found(message: &str) -> Response<Body> {
     (StatusCode::NOT_FOUND, message.to_owned()).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(values: &[&str]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for value in values {
+            map.append("x-forwarded-for", value.parse().unwrap());
+        }
+        map
+    }
+
+    const LOOPBACK: &str = "127.0.0.1:50000";
+
+    #[test]
+    fn socket_source_ignores_forwarded_for() {
+        let ip = resolve_peer_ip(
+            PeerSource::Socket,
+            LOOPBACK.parse().unwrap(),
+            &headers(&["100.64.0.9"]),
+        );
+        assert_eq!(ip, Ok("127.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn forwarded_for_uses_the_nearest_proxy_entry() {
+        let peer = LOOPBACK.parse().unwrap();
+        let resolve =
+            |values: &[&str]| resolve_peer_ip(PeerSource::ForwardedFor, peer, &headers(values));
+
+        assert_eq!(resolve(&["100.64.0.9"]), Ok("100.64.0.9".parse().unwrap()));
+        assert_eq!(
+            resolve(&["1.2.3.4, 100.64.0.9"]),
+            Ok("100.64.0.9".parse().unwrap())
+        );
+        assert_eq!(
+            resolve(&["1.2.3.4", "fd7a:115c:a1e0::1"]),
+            Ok("fd7a:115c:a1e0::1".parse().unwrap())
+        );
+        assert!(resolve(&[]).is_err());
+        assert!(resolve(&["not-an-ip"]).is_err());
+    }
 }

@@ -2,9 +2,10 @@
 //!
 //! Two subcommands share one binary:
 //!
-//! * [`serve`] runs on an always-on machine and is the only zev node on the
-//!   tailnet. It keeps a registry of connected MCP servers and reverse-proxies
-//!   `/{name}` to them.
+//! * [`serve`] runs on an always-on machine. It keeps a registry of connected
+//!   MCP servers and reverse-proxies `/{name}` to them, published over HTTPS as
+//!   the Tailscale Service `svc:mcp` (or, with `--embedded`, over plain HTTP
+//!   from an embedded tailnet node).
 //! * [`connect`] runs next to the stdio MCP server. It spawns the child, speaks
 //!   stdio MCP to it, and serves Streamable HTTP over the host's own Tailscale
 //!   address, registering itself with `serve`.
@@ -12,6 +13,8 @@
 mod connect;
 mod net;
 mod serve;
+mod setup;
+mod tailscale_cli;
 
 use std::path::PathBuf;
 
@@ -38,15 +41,22 @@ enum Command {
 
 #[derive(Debug, clap::Args)]
 struct ServeArgs {
-    /// Hostname to request for the tailnet node.
+    /// Gateway name: the Tailscale Service `svc:<hostname>`, reachable at
+    /// `https://<hostname>.<tailnet>.ts.net`. With `--embedded`, the hostname
+    /// requested for the embedded node instead.
     #[arg(long, default_value = "mcp")]
     hostname: String,
-    /// Directory for persistent state (tailnet node keys).
+    /// Loopback port `tailscale serve` proxies to (default 8788). With
+    /// `--embedded`, the plain-HTTP port inside the tailnet (default 80).
     #[arg(long)]
+    port: Option<u16>,
+    /// Legacy mode: run an embedded tailscale-rs node serving plain HTTP,
+    /// instead of a Tailscale Service on this host's Tailscale install.
+    #[arg(long, conflicts_with = "local")]
+    embedded: bool,
+    /// Directory for persistent state (embedded tailnet node keys).
+    #[arg(long, requires = "embedded")]
     state_dir: Option<PathBuf>,
-    /// Port to listen on inside the tailnet.
-    #[arg(long, default_value_t = 80)]
-    port: u16,
     /// Development only: serve on a plain TCP address with no tailnet node.
     #[arg(long, hide = true)]
     local: Option<std::net::SocketAddr>,
@@ -54,10 +64,13 @@ struct ServeArgs {
 
 #[derive(Debug, clap::Args)]
 struct ConnectArgs {
-    /// Name this server is reachable under, i.e. `http://<gateway>/<name>`.
+    /// Name this server is reachable under, i.e. `https://<gateway>/<name>`.
     #[arg(long)]
     name: String,
-    /// Gateway host or `host:port`, resolved by the OS (MagicDNS works).
+    /// Gateway: a URL, a host, or `host:port`. Without a scheme it is reached
+    /// over HTTPS, and a bare name like `mcp` is expanded with this tailnet's
+    /// MagicDNS suffix so it matches the certificate. Use `http://mcp` for a
+    /// `serve --embedded` gateway.
     #[arg(long, default_value = "mcp")]
     server: String,
     /// Address to serve MCP on. Defaults to this host's tailnet IPv4.

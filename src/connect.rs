@@ -28,11 +28,16 @@ use tracing::{info, warn};
 
 use crate::ConnectArgs;
 use crate::net::tailnet_ipv4;
+use crate::tailscale_cli::TailscaleCli;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 pub async fn run(args: ConnectArgs) -> Result<()> {
     validate_name(&args.name)?;
+    // Resolve the gateway before spawning anything, so a bad `--server` fails
+    // fast instead of after the child is up.
+    let gateway = resolve_gateway(&args.server).await?;
+    info!(%gateway, "using gateway");
 
     let ip = match args.bind {
         Some(ip) => ip,
@@ -130,7 +135,7 @@ pub async fn run(args: ConnectArgs) -> Result<()> {
     });
 
     let notifier = Notifier {
-        server: args.server.clone(),
+        gateway,
         name: args.name.clone(),
         port,
         client: reqwest_client(),
@@ -195,18 +200,83 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn gateway_url(server: &str, path: &str) -> String {
-    let has_scheme = server.contains("://");
-    let base = match has_scheme {
-        true => server.trim_end_matches('/').to_owned(),
-        false => format!("http://{}", server.trim_end_matches('/')),
+/// Turn `--server` into the gateway's base URL, asking the host's Tailscale for
+/// the MagicDNS suffix only when a bare name needs one.
+async fn resolve_gateway(server: &str) -> Result<String> {
+    let suffix = match needs_magic_dns_suffix(server) {
+        true => {
+            let status = TailscaleCli::locate()?.status().await.with_context(|| {
+                format!("looking up the MagicDNS suffix to expand --server {server:?}")
+            })?;
+            status.magic_dns_suffix().map(str::to_owned)
+        }
+        false => None,
     };
-    format!("{base}{path}")
+    gateway_base(server, suffix.as_deref())
+}
+
+/// Split `host[:port]` (or `[v6]:port`) into the host and the `:port` tail.
+fn split_host_port(server: &str) -> (&str, &str) {
+    if server.starts_with('[') {
+        return match server.find(']') {
+            Some(end) => server.split_at(end + 1),
+            None => (server, ""),
+        };
+    }
+    match server.matches(':').count() {
+        1 => server.split_at(server.find(':').unwrap()),
+        _ => (server, ""),
+    }
+}
+
+fn is_local_or_ip(host: &str) -> bool {
+    host == "localhost" || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+}
+
+/// Whether `server` is a bare tailnet name (like `mcp`) that must be expanded
+/// to a full MagicDNS name for its HTTPS certificate to match.
+fn needs_magic_dns_suffix(server: &str) -> bool {
+    let server = server.trim_end_matches('/');
+    if server.contains("://") {
+        return false;
+    }
+    let (host, _) = split_host_port(server);
+    !host.contains('.') && !is_local_or_ip(host)
+}
+
+/// Build the gateway's base URL from `--server`.
+///
+/// The default gateway is a Tailscale Service served over HTTPS, so anything
+/// without a scheme gets `https://`, and a bare name gets the MagicDNS suffix
+/// because the certificate only covers `<name>.<tailnet>.ts.net`. IP literals
+/// and `localhost` stay on plain HTTP: no certificate covers them, and they only
+/// make sense for `serve --local` or an `--embedded` gateway. An explicit
+/// scheme is always used as given.
+fn gateway_base(server: &str, magic_dns_suffix: Option<&str>) -> Result<String> {
+    let server = server.trim_end_matches('/');
+    if server.contains("://") {
+        return Ok(server.to_owned());
+    }
+    let (host, port) = split_host_port(server);
+    if is_local_or_ip(host) {
+        return Ok(format!("http://{server}"));
+    }
+    if host.contains('.') {
+        return Ok(format!("https://{server}"));
+    }
+    match magic_dns_suffix {
+        Some(suffix) => Ok(format!("https://{host}.{suffix}{port}")),
+        None => bail!(
+            "can't expand --server {server:?} without this tailnet's MagicDNS suffix; pass the \
+             full name, e.g. --server https://{host}.<tailnet>.ts.net"
+        ),
+    }
 }
 
 #[derive(Clone)]
 struct Notifier {
-    server: String,
+    /// Base URL of the gateway, from [`gateway_base`].
+    gateway: String,
     name: String,
     port: u16,
     client: reqwest::Client,
@@ -214,7 +284,7 @@ struct Notifier {
 
 impl Notifier {
     async fn register(&self) -> Result<()> {
-        let url = gateway_url(&self.server, "/api/register");
+        let url = format!("{}/api/register", self.gateway);
         let body = json!({ "name": self.name, "port": self.port });
         let started = std::time::Instant::now();
         let response = self.client.put(&url).json(&body).send().await?;
@@ -235,7 +305,7 @@ impl Notifier {
     }
 
     async fn unregister(&self) {
-        let url = gateway_url(&self.server, &format!("/api/register/{}", self.name));
+        let url = format!("{}/api/register/{}", self.gateway, self.name);
         if let Err(err) = self.client.delete(url).send().await {
             warn!(%err, "failed to unregister");
         }
@@ -366,5 +436,61 @@ fn into_mcp_error(error: ServiceError) -> McpError {
     match error {
         ServiceError::McpError(error) => error,
         other => McpError::internal_error(other.to_string(), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SUFFIX: Option<&str> = Some("tail1234.ts.net");
+
+    #[test]
+    fn bare_names_expand_to_https_magic_dns() {
+        assert!(needs_magic_dns_suffix("mcp"));
+        assert_eq!(
+            gateway_base("mcp", SUFFIX).unwrap(),
+            "https://mcp.tail1234.ts.net"
+        );
+        assert_eq!(
+            gateway_base("mcp:8443/", SUFFIX).unwrap(),
+            "https://mcp.tail1234.ts.net:8443"
+        );
+        assert!(gateway_base("mcp", None).is_err());
+    }
+
+    #[test]
+    fn full_names_default_to_https() {
+        assert!(!needs_magic_dns_suffix("mcp.tail1234.ts.net"));
+        assert_eq!(
+            gateway_base("mcp.tail1234.ts.net", None).unwrap(),
+            "https://mcp.tail1234.ts.net"
+        );
+    }
+
+    #[test]
+    fn explicit_schemes_are_kept() {
+        assert!(!needs_magic_dns_suffix("http://mcp"));
+        assert_eq!(gateway_base("http://mcp/", None).unwrap(), "http://mcp");
+        assert_eq!(
+            gateway_base("https://mcp.example.ts.net", None).unwrap(),
+            "https://mcp.example.ts.net"
+        );
+    }
+
+    #[test]
+    fn ips_and_localhost_stay_plain_http() {
+        for server in [
+            "127.0.0.1:8787",
+            "100.64.0.1",
+            "localhost:8787",
+            "[::1]:8787",
+        ] {
+            assert!(!needs_magic_dns_suffix(server), "{server}");
+            assert_eq!(
+                gateway_base(server, None).unwrap(),
+                format!("http://{server}")
+            );
+        }
     }
 }
