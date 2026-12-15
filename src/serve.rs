@@ -1,7 +1,16 @@
 //! `zev serve`: the tailnet gateway.
 //!
-//! Runs an embedded Tailscale node (the only zev node on the tailnet) and hands
-//! it to the shared gateway core in [`crate::proxy`].
+//! By default the gateway is a **Tailscale Service**: zev listens on loopback
+//! and the host's own Tailscale install publishes it as `svc:<hostname>` over
+//! HTTPS (`tailscale serve --service`), with a real certificate for
+//! `<hostname>.<tailnet>.ts.net`. The Service name is independent of the host's
+//! device name, and some MCP clients refuse plain HTTP.
+//!
+//! `--embedded` keeps the original mode: an embedded tailscale-rs node named
+//! `<hostname>` serving plain HTTP. tailscale-rs has no certificates or Service
+//! support, which is why it is no longer the default.
+//!
+//! Either way the shared gateway core lives in [`crate::proxy`].
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,7 +23,13 @@ use tokio::signal;
 use tracing::{info, warn};
 
 use crate::ServeArgs;
-use crate::proxy::{self, Dialer, PeerAddr, Registry};
+use crate::proxy::{self, Dialer, PeerAddr, PeerSource, Registry};
+use crate::tailscale_cli::{self, TailscaleCli};
+
+/// Default loopback port for the Service backend.
+const DEFAULT_SERVICE_PORT: u16 = 8788;
+/// Default tailnet port for the embedded node.
+const DEFAULT_EMBEDDED_PORT: u16 = 80;
 
 /// Dials `connect` nodes through the embedded tailnet device.
 #[derive(Clone)]
@@ -77,7 +92,78 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     if let Some(addr) = args.local {
         return run_local(addr).await;
     }
+    if args.embedded {
+        return run_embedded(args).await;
+    }
+    run_service(args).await
+}
 
+/// Default mode: publish the gateway as the Tailscale Service
+/// `svc:<hostname>` over HTTPS through the host's Tailscale install.
+async fn run_service(args: ServeArgs) -> Result<()> {
+    let name = args.hostname;
+    anyhow::ensure!(
+        tailscale_cli::is_valid_service_name(&name),
+        "invalid --hostname {name:?} for a Tailscale Service: use lowercase letters, \
+         digits and '-'"
+    );
+    let service = format!("svc:{name}");
+    let port = args.port.unwrap_or(DEFAULT_SERVICE_PORT);
+
+    let cli = TailscaleCli::locate()?;
+    let status = cli.status().await?;
+    let problems = status.service_host_problems();
+    if !problems.is_empty() {
+        anyhow::bail!(
+            "this host can't publish {service} yet:\n  - {}\n\
+             See the README for the one-time tailnet setup, or run `zev serve --embedded` \
+             for the plain-HTTP gateway.",
+            problems.join("\n  - ")
+        );
+    }
+
+    // Loopback only: requests are trusted to come from `tailscale serve`, which
+    // is what makes its `X-Forwarded-For` header safe to believe.
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding {addr}"))?;
+    info!(address = %addr, "gateway backend listening");
+
+    cli.serve_service(&service, port).await?;
+    match status.magic_dns_suffix() {
+        Some(suffix) => {
+            info!(%service, url = %format!("https://{name}.{suffix}/"), "serving as tailscale service")
+        }
+        None => info!(%service, "serving as tailscale service"),
+    }
+
+    let registry = Registry::new();
+    registry.spawn_sweeper();
+
+    // `connect` nodes are other devices on the tailnet; the host's own
+    // Tailscale install routes to them, so plain TCP is enough.
+    let app = proxy::router_with_peer_source(proxy::TcpDialer, registry, PeerSource::ForwardedFor);
+    let served = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<PeerAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
+
+    // Stop advertising so clients aren't routed to a dead backend while zev is
+    // down; the next start re-advertises.
+    match cli.drain_service(&service).await {
+        Ok(()) => info!(%service, "drained tailscale service"),
+        Err(err) => warn!(%err, "could not drain tailscale service"),
+    }
+
+    served?;
+    Ok(())
+}
+
+/// Legacy mode: an embedded tailscale-rs node serving plain HTTP.
+async fn run_embedded(args: ServeArgs) -> Result<()> {
     let state_dir = state_dir(args.state_dir);
     std::fs::create_dir_all(&state_dir)
         .with_context(|| format!("creating {}", state_dir.display()))?;
@@ -106,7 +192,9 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     // early TCP activity trips `internal error (actor missing or shutdown)`.
     let ip = wait_for_addr(&mut device).await?;
     let device = Arc::new(device);
-    let listener = device.tcp_listen((ip, args.port).into()).await?;
+    let listener = device
+        .tcp_listen((ip, args.port.unwrap_or(DEFAULT_EMBEDDED_PORT)).into())
+        .await?;
     info!(address = %listener.local_addr(), "serving on tailnet");
 
     let registry = Registry::new();
