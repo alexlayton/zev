@@ -535,10 +535,38 @@ mod tests {
         );
     }
 
-    /// Regression test: an HTTP client cancelling a request must reach the
-    /// shared stdio child, which otherwise keeps doing abandoned work.
-    #[tokio::test]
-    async fn client_cancellation_reaches_the_stdio_child() {
+    /// A `tools/call` (id 42) that the child has started and won't finish until
+    /// it is cancelled.
+    struct BlockedCall {
+        http: reqwest::Client,
+        url: String,
+        session: String,
+        /// The client's unanswered HTTP request.
+        pending: tokio::task::JoinHandle<reqwest::Response>,
+        /// Notified once the child sees the cancellation.
+        cancelled: std::sync::Arc<tokio::sync::Notify>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    async fn post_mcp(
+        client: &reqwest::Client,
+        url: &str,
+        session: Option<&str>,
+        body: serde_json::Value,
+    ) -> reqwest::Response {
+        let mut request = client
+            .post(url)
+            .header("accept", "application/json, text/event-stream")
+            .json(&body);
+        if let Some(session) = session {
+            request = request.header("mcp-session-id", session);
+        }
+        request.send().await.unwrap()
+    }
+
+    /// Put a [`ProxyHandler`] in front of a blocking child, and start a call
+    /// through it over HTTP.
+    async fn start_blocked_call() -> BlockedCall {
         use std::sync::Arc;
 
         use rmcp::model::ServerCapabilities;
@@ -629,22 +657,6 @@ mod tests {
         });
         let url = format!("http://{addr}{}", passthrough::MCP_PATH);
 
-        async fn post_mcp(
-            client: &reqwest::Client,
-            url: &str,
-            session: Option<&str>,
-            body: serde_json::Value,
-        ) -> reqwest::Response {
-            let mut request = client
-                .post(url)
-                .header("accept", "application/json, text/event-stream")
-                .json(&body);
-            if let Some(session) = session {
-                request = request.header("mcp-session-id", session);
-            }
-            request.send().await.unwrap()
-        }
-
         let http = reqwest::Client::new();
         let response = post_mcp(
             &http,
@@ -703,10 +715,26 @@ mod tests {
             .await
             .expect("the tool call never reached the child");
 
+        BlockedCall {
+            http,
+            url,
+            session,
+            pending,
+            cancelled,
+            server,
+        }
+    }
+
+    /// Regression test: an HTTP client cancelling a request must reach the
+    /// shared stdio child, which otherwise keeps doing abandoned work.
+    #[tokio::test]
+    async fn client_cancellation_reaches_the_stdio_child() {
+        let call = start_blocked_call().await;
+
         let response = post_mcp(
-            &http,
-            &url,
-            Some(&session),
+            &call.http,
+            &call.url,
+            Some(&call.session),
             json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/cancelled",
@@ -716,11 +744,33 @@ mod tests {
         .await;
         assert!(response.status().is_success());
 
-        tokio::time::timeout(Duration::from_secs(5), cancelled.notified())
+        tokio::time::timeout(Duration::from_secs(5), call.cancelled.notified())
             .await
             .expect("the child never saw the cancellation");
-        pending.abort();
-        server.abort();
+        call.pending.abort();
+        call.server.abort();
+    }
+
+    /// A client that disconnects and ends its session must not leave its call
+    /// running in the shared child. rmcp drains a closing session for 5s first.
+    #[tokio::test]
+    async fn ending_a_session_cancels_its_calls_in_the_stdio_child() {
+        let call = start_blocked_call().await;
+        call.pending.abort();
+
+        let response = call
+            .http
+            .delete(&call.url)
+            .header("mcp-session-id", &call.session)
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+
+        tokio::time::timeout(Duration::from_secs(15), call.cancelled.notified())
+            .await
+            .expect("the child never saw the cancellation");
+        call.server.abort();
     }
 
     #[test]
