@@ -4,6 +4,7 @@
 //! No embedded Tailscale node here: `connect` uses the host's existing
 //! Tailscale install, so the gateway stays the only zev machine on the tailnet.
 
+use std::future::IntoFuture;
 use std::net::IpAddr;
 use std::process::Stdio;
 use std::time::Duration;
@@ -186,9 +187,17 @@ async fn publish(
     let server_task = tokio::spawn({
         let cancellation = cancellation.clone();
         async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move { cancellation.cancelled_owned().await })
-                .await
+            zev::proxy::serve_until_shutdown(
+                async move { cancellation.cancelled_owned().await },
+                |stop| {
+                    axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            let _ = stop.await;
+                        })
+                        .into_future()
+                },
+            )
+            .await
         }
     });
 
