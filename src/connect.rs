@@ -370,7 +370,13 @@ impl Notifier {
     }
 
     async fn unregister(&self) {
-        let url = format!("{}/api/register/{}", self.gateway, self.name);
+        // Send our port so the gateway only removes the route if it is still
+        // ours; otherwise a restart's old process exiting would take out the
+        // new process's route.
+        let url = format!(
+            "{}/api/register/{}?port={}",
+            self.gateway, self.name, self.port
+        );
         if let Err(err) = self.client.delete(url).send().await {
             warn!(%err, "failed to unregister");
         }
