@@ -64,7 +64,7 @@ mode leans on the host's own Tailscale install:
 - **Registry**: in memory only, `name -> (upstream SocketAddr, last_seen)`. An entry expires 30s after its last heartbeat. Registering an existing name **overwrites** it.
 - **Internal API**:
   - `PUT /api/register` with body `{"name": "...", "port": 1234}`. Upstream = `http://<peer tailnet IP of the request>:<port>/mcp` (the socket peer, or `X-Forwarded-For` behind `tailscale serve`). Idempotent; also serves as the heartbeat.
-  - `DELETE /api/register/{name}`
+  - `DELETE /api/register/{name}?port={port}` removes the route only if it still points at the caller (`X-Forwarded-For`, or the socket, plus `port`). Without `port` it removes whatever is registered, for older `connect`s.
   - `GET /api/routes`: JSON list of `{name, upstream, last_seen_secs_ago}`.
 - **Proxy**: `ANY /{name}` (and `/{name}/{*rest}`) streams a reverse proxy to the upstream `/mcp`.
   - No buffering, so SSE streams work.
@@ -109,7 +109,7 @@ zev connect --name <name> [--server mcp] [--bind <ip>] --url http://127.0.0.1:PO
     later); requests get 502 until it's up. `connect` runs until Ctrl-C.
   - The gateway can't tell the two modes apart: both register a port and serve `/mcp`.
 - Heartbeat: `PUT <gateway>/api/register` every 10s. This survives server restarts.
-- Ctrl-C: `DELETE /api/register/{name}` (best effort), kill the child, exit 0. If the child exits or crashes, zev exits non-zero.
+- Ctrl-C: `DELETE /api/register/{name}?port={port}` (best effort), kill the child, exit 0. Because the gateway checks the port, a `connect` that is shutting down can't remove the route of a newer `connect` that has taken over the name. If the child exits or crashes, zev exits non-zero.
 - Foreground only. No daemon mode.
 
 ## Non-goals (v1)

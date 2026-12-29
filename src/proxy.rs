@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::extract::connect_info::Connected;
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, put};
@@ -22,7 +22,7 @@ use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// How long a registration survives without a heartbeat. `connect` beats every
 /// 10s, so this tolerates two missed beats plus slack.
@@ -31,6 +31,17 @@ pub const REGISTRY_TTL: Duration = Duration::from_secs(30);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// Reserved first path segment used for the internal API.
 pub const API_PREFIX: &str = "api";
+
+/// What [`Registry::remove_if_owned_by`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// The route pointed at the caller and was removed.
+    Removed,
+    /// There was no route with that name.
+    Absent,
+    /// The route existed but pointed somewhere else; left alone.
+    OwnedBy(SocketAddr),
+}
 
 /// Dials a `connect` node. `serve` dials through the tailnet; tests dial TCP.
 pub trait Dialer: Clone + Send + Sync + 'static {
@@ -132,6 +143,24 @@ impl Registry {
                 }
             }
         });
+    }
+}
+
+impl Registry {
+    /// Remove `name` only if it still points at `owner`.
+    ///
+    /// A `connect` that is stopping must not remove the route a newer `connect`
+    /// (restarted on a new port, or another machine) has taken over.
+    pub fn remove_if_owned_by(&self, name: &str, owner: SocketAddr) -> Removal {
+        let mut guard = self.0.write().unwrap();
+        match guard.get(name) {
+            Some(entry) if entry.peer == owner => {
+                guard.remove(name);
+                Removal::Removed
+            }
+            Some(entry) => Removal::OwnedBy(entry.peer),
+            None => Removal::Absent,
+        }
     }
 }
 
@@ -276,7 +305,18 @@ async fn register<D: Dialer>(
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let upstream = SocketAddr::new(ip, request.port);
     match state.registry.upsert(&name, upstream) {
-        Some(previous) => info!(%name, %upstream, %previous, "re-registered (replacing route)"),
+        // The same node checking in every 10s is the normal case; logging it
+        // at info would drown out real changes.
+        Some(previous) if previous == upstream => debug!(%name, %upstream, "heartbeat"),
+        Some(previous) if previous.ip() == upstream.ip() => {
+            info!(%name, %upstream, %previous, "re-registered on a new port")
+        }
+        Some(previous) => warn!(
+            %name,
+            %upstream,
+            %previous,
+            "route taken over by another node"
+        ),
         None => info!(%name, %upstream, "registered"),
     }
 
@@ -287,14 +327,44 @@ async fn register<D: Dialer>(
     }))
 }
 
+#[derive(Debug, Deserialize)]
+struct UnregisterQuery {
+    port: Option<u16>,
+}
+
 async fn unregister<D: Dialer>(
     State(state): State<AppState<D>>,
+    ConnectInfo(PeerAddr(peer)): ConnectInfo<PeerAddr>,
+    headers: HeaderMap,
     Path(name): Path<String>,
-) -> StatusCode {
-    if state.registry.remove(&name) {
-        info!(%name, "unregistered");
+    Query(query): Query<UnregisterQuery>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let removal = match query.port {
+        // Only remove the route this caller owns: a route may have been
+        // replaced since the caller registered, and the replacement must
+        // survive.
+        Some(port) => {
+            let ip = resolve_peer_ip(state.peer_source, peer, &headers)
+                .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+            state
+                .registry
+                .remove_if_owned_by(&name, SocketAddr::new(ip, port))
+        }
+        // No port: the caller isn't identifying itself (an older `connect`), so
+        // fall back to removing whatever is registered.
+        None if state.registry.remove(&name) => Removal::Removed,
+        None => Removal::Absent,
+    };
+    match removal {
+        Removal::Removed => info!(%name, "unregistered"),
+        Removal::Absent => debug!(%name, "unregister: no such route"),
+        Removal::OwnedBy(owner) => warn!(
+            %name,
+            %owner,
+            "ignored unregister: route now belongs to another node"
+        ),
     }
-    StatusCode::NO_CONTENT
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn routes<D: Dialer>(State(state): State<AppState<D>>) -> Json<Vec<RouteInfo>> {
