@@ -12,6 +12,7 @@
 //!
 //! Either way the shared gateway core lives in [`crate::proxy`].
 
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -159,11 +160,18 @@ async fn run_service(args: ServeArgs) -> Result<()> {
     // `connect` nodes are other devices on the tailnet; the host's own
     // Tailscale install routes to them, so plain TCP is enough.
     let app = proxy::router_with_peer_source(proxy::TcpDialer, registry, PeerSource::ForwardedFor);
-    let served = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<PeerAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
+    // Serve through the bounded shutdown, so an idle SSE client can't keep
+    // zev from draining the Service below.
+    let served = proxy::serve_until_shutdown(shutdown_signal(), |stop| {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stop.await;
+        })
+        .into_future()
+    })
     .await;
     monitor.abort();
 
@@ -267,11 +275,16 @@ async fn run_embedded(args: ServeArgs) -> Result<()> {
 
     let app = proxy::router(TailscaleDialer(device), registry);
 
-    axum::serve(
-        tailscale::axum::Listener::from(listener),
-        app.into_make_service_with_connect_info::<PeerAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
+    proxy::serve_until_shutdown(shutdown_signal(), |stop| {
+        axum::serve(
+            tailscale::axum::Listener::from(listener),
+            app.into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stop.await;
+        })
+        .into_future()
+    })
     .await?;
 
     Ok(())
@@ -329,11 +342,17 @@ async fn run_local(addr: SocketAddr) -> Result<()> {
     let registry = Registry::new();
     registry.spawn_sweeper();
 
-    axum::serve(
-        listener,
-        proxy::router(proxy::TcpDialer, registry).into_make_service_with_connect_info::<PeerAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
+    proxy::serve_until_shutdown(shutdown_signal(), |stop| {
+        axum::serve(
+            listener,
+            proxy::router(proxy::TcpDialer, registry)
+                .into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stop.await;
+        })
+        .into_future()
+    })
     .await?;
 
     Ok(())

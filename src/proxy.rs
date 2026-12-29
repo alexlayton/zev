@@ -424,6 +424,54 @@ fn not_found(message: &str) -> Response<Body> {
     (StatusCode::NOT_FOUND, message.to_owned()).into_response()
 }
 
+/// How long [`serve_until_shutdown`] waits for open connections to finish
+/// after `shutdown` fires.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Serve until `shutdown` resolves, then give open connections up to
+/// [`SHUTDOWN_GRACE`] to finish before returning anyway.
+///
+/// Plain `axum::serve` graceful shutdown waits for every open connection, and
+/// that never happens while a client holds an SSE stream open (MCP clients
+/// keep one open for server-initiated messages): `serve` would never get to
+/// drain its Tailscale Service on Ctrl-C, leaving clients routed to a dead
+/// gateway, and `connect` would never exit. So `shutdown` is turned into a
+/// two-stage stop: graceful first, then hard once the grace has passed.
+///
+/// Connections abandoned by the hard stop are still running on spawned tasks;
+/// they end when the process (or runtime) does, which is what every caller is
+/// about to do.
+///
+/// `serve` builds the server around a stop signal it resolves once `shutdown`
+/// has fired, e.g.
+/// `|stop| axum::serve(listener, app).with_graceful_shutdown(async move { let _ = stop.await; })`.
+pub async fn serve_until_shutdown<S>(
+    shutdown: impl Future<Output = ()>,
+    serve: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> S,
+) -> std::io::Result<()>
+where
+    S: Future<Output = std::io::Result<()>>,
+{
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let serve = serve(stop_rx);
+    tokio::pin!(serve);
+    tokio::select! {
+        result = &mut serve => return result,
+        _ = shutdown => {}
+    }
+    let _ = stop_tx.send(());
+    match tokio::time::timeout(SHUTDOWN_GRACE, &mut serve).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(
+                grace_secs = SHUTDOWN_GRACE.as_secs(),
+                "connections still open after the shutdown grace; dropping them"
+            );
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,5 +513,63 @@ mod tests {
         );
         assert!(resolve(&[]).is_err());
         assert!(resolve(&["not-an-ip"]).is_err());
+    }
+
+    /// Serve like `serve` and `connect` do, stopping when `trigger` fires.
+    async fn serve_test(
+        listener: tokio::net::TcpListener,
+        app: Router,
+        trigger: tokio::sync::oneshot::Receiver<()>,
+    ) -> std::io::Result<()> {
+        serve_until_shutdown(
+            async move {
+                let _ = trigger.await;
+            },
+            |stop| {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = stop.await;
+                    })
+                    .into_future()
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_an_ongoing_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // A response that starts and then never ends, like an SSE stream.
+        let app = Router::new().route(
+            "/hold",
+            get(|| async {
+                Body::from_stream(futures::stream::pending::<
+                    Result<axum::body::Bytes, std::io::Error>,
+                >())
+            }),
+        );
+        let (trigger, triggered) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(serve_test(listener, app, triggered));
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /hold HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0; 12];
+        client.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200");
+
+        let started = Instant::now();
+        trigger.send(()).unwrap();
+        serving.await.unwrap().unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < SHUTDOWN_GRACE + Duration::from_secs(1),
+            "{elapsed:?}"
+        );
     }
 }
