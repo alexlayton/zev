@@ -46,8 +46,10 @@ mode leans on the host's own Tailscale install:
   because zev listens on loopback.
 - Outbound proxying to `connect` nodes uses plain TCP through the host's network
   stack; `tailscaled` routes 100.x addresses.
-- Ctrl-C: `tailscale serve drain svc:<hostname>` (best effort) so clients aren't
-  routed to a stopped backend; the next start re-advertises.
+- Ctrl-C: stops accepting connections, waits at most 2s for open ones (an open
+  SSE stream would otherwise block graceful shutdown), then runs
+  `tailscale serve drain svc:<hostname>` (best effort) so clients aren't routed
+  to a stopped backend; the next start re-advertises.
 - The CLI is found via `$ZEV_TAILSCALE`, `PATH`, then the macOS app bundle.
 - One-time tailnet setup (README): define `svc:mcp` with `tcp:443`, tag owner
   for the host, a grant to `svc:mcp:443`, optional `autoApprovers.services`.
@@ -61,7 +63,7 @@ mode leans on the host's own Tailscale install:
 
 **Both modes:**
 
-- **Registry**: in memory only, `name -> (upstream SocketAddr, last_seen)`. An entry expires 30s after its last heartbeat. Registering an existing name **overwrites** it.
+- **Registry**: in memory only, `name -> (upstream SocketAddr, last_seen)`. An entry expires 30s after its last heartbeat. Registering an existing name **overwrites** it. Only registrations renew the lease; proxied client requests don't.
 - **Internal API**:
   - `PUT /api/register` with body `{"name": "...", "port": 1234}`. Upstream = `http://<peer tailnet IP of the request>:<port>/mcp` (the socket peer, or `X-Forwarded-For` behind `tailscale serve`). Idempotent; also serves as the heartbeat.
   - `DELETE /api/register/{name}?port={port}` removes the route only if it still points at the caller (`X-Forwarded-For`, or the socket, plus `port`). Without `port` it removes whatever is registered, for older `connect`s.
@@ -69,7 +71,8 @@ mode leans on the host's own Tailscale install:
 - **Proxy**: `ANY /{name}` (and `/{name}/{*rest}`) streams a reverse proxy to the upstream `/mcp`.
   - No buffering, so SSE streams work.
   - All headers pass through, including `Mcp-Session-Id`.
-  - Unknown name → 404. Upstream unreachable → 502.
+  - Unknown name → 404. Upstream unreachable → 502. A dial that hasn't
+    connected after 10s is abandoned with a 502.
 - `api` is a reserved name and can't be registered.
 
 ### `zev serve --local <addr>` (development only)
@@ -110,6 +113,8 @@ zev connect --name <name> [--server mcp] [--bind <ip>] --url http://127.0.0.1:PO
   - The gateway can't tell the two modes apart: both register a port and serve `/mcp`.
 - Heartbeat: `PUT <gateway>/api/register` every 10s. This survives server restarts.
 - Ctrl-C: `DELETE /api/register/{name}?port={port}` (best effort), kill the child, exit 0. Because the gateway checks the port, a `connect` that is shutting down can't remove the route of a newer `connect` that has taken over the name. If the child exits or crashes, zev exits non-zero.
+- Ctrl-C and shutdowns wait at most 2s for open connections (an open SSE
+  stream would otherwise block graceful shutdown forever), then exit anyway.
 - Foreground only. No daemon mode.
 
 ## Non-goals (v1)

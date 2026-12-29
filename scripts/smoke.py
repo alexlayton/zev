@@ -13,6 +13,7 @@ and `connect --url` in front of that same Streamable HTTP endpoint:
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -36,6 +37,36 @@ def get(url):
     req = urllib.request.Request(url)
     with urllib.request.urlopen(req, timeout=10) as response:
         return response.status, response.read()
+
+
+def open_stream(url):
+    """Open the Streamable HTTP GET stream and read its first event.
+
+    Leaves the stream open, the way an MCP client listening for
+    server-initiated messages does.
+    """
+    status, headers, _ = post(
+        url,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "zev-smoke", "version": "0"},
+            },
+        },
+    )
+    assert status == 200, status
+    session = headers.get("mcp-session-id") or headers.get("Mcp-Session-Id")
+    headers = {"mcp-session-id": session}
+    post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, headers)
+    req = urllib.request.Request(url, headers={**headers, "Accept": "text/event-stream"})
+    response = urllib.request.urlopen(req, timeout=10)
+    print(f"GET stream -> {response.status} {response.readline()!r}")
+    assert response.status == 200, response.status
+    return response
 
 
 def initialize(url):
@@ -167,6 +198,20 @@ def main():
 
         wait_for_route("http")
         exercise(f"http://127.0.0.1:{PORT}/http")
+
+        # Ctrl-C must stop `connect --url` and `serve` promptly even while a
+        # client holds an SSE stream open, and `serve` must still drain.
+        stream = open_stream(f"http://127.0.0.1:{PORT}/http")
+        try:
+            for label, proc in (("connect --url", passthrough), ("serve", gateway)):
+                proc.send_signal(signal.SIGINT)
+                try:
+                    code = proc.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    raise AssertionError(f"{label} did not stop within 6s")
+                print(f"{label} stopped with {code}")
+        finally:
+            stream.close()
 
         print("SMOKE TEST PASSED")
         return 0

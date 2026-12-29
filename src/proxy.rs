@@ -29,6 +29,13 @@ use tracing::{debug, info, warn};
 pub const REGISTRY_TTL: Duration = Duration::from_secs(30);
 /// How often expired registrations are swept.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a dial to a `connect` node may take before the request fails.
+///
+/// A `connect` machine that is asleep or off the tailnet can leave a dial
+/// hanging until the OS TCP timeout, over a minute on some platforms. Failing
+/// sooner turns that into a quick, clear 502; the timeout still leaves room
+/// for the first connection to a node to come up through the tailnet.
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Reserved first path segment used for the internal API.
 pub const API_PREFIX: &str = "api";
 
@@ -97,16 +104,14 @@ impl Registry {
         self.0.write().unwrap().remove(name).is_some()
     }
 
-    /// Refresh a route's lease and return its upstream address.
-    pub fn touch(&self, name: &str) -> Option<SocketAddr> {
-        let mut guard = self.0.write().unwrap();
-        match guard.get_mut(name) {
-            Some(entry) => {
-                entry.last_seen = Instant::now();
-                Some(entry.peer)
-            }
-            None => None,
-        }
+    /// Look up a route's upstream address without touching its lease.
+    ///
+    /// Proxied client traffic deliberately does not keep a route alive: the
+    /// lease follows heartbeats only, so a `connect` node that dies or sleeps
+    /// expires even while clients keep retrying against its stale route.
+    pub fn lookup(&self, name: &str) -> Option<SocketAddr> {
+        let guard = self.0.read().unwrap();
+        guard.get(name).map(|entry| entry.peer)
     }
 
     pub fn snapshot(&self) -> Vec<RouteInfo> {
@@ -123,11 +128,12 @@ impl Registry {
         routes
     }
 
-    /// Drop routes whose last heartbeat is older than [`REGISTRY_TTL`].
-    fn sweep(&self) -> usize {
+    /// Drop routes whose last heartbeat at `now` is older than
+    /// [`REGISTRY_TTL`].
+    fn sweep(&self, now: Instant) -> usize {
         let mut guard = self.0.write().unwrap();
         let before = guard.len();
-        guard.retain(|_, entry| entry.last_seen.elapsed() < REGISTRY_TTL);
+        guard.retain(|_, entry| now.saturating_duration_since(entry.last_seen) < REGISTRY_TTL);
         before - guard.len()
     }
 
@@ -137,7 +143,7 @@ impl Registry {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(SWEEP_INTERVAL).await;
-                let dropped = registry.sweep();
+                let dropped = registry.sweep(Instant::now());
                 if dropped > 0 {
                     info!(dropped, "expired stale registrations");
                 }
@@ -386,7 +392,7 @@ async fn proxy<D: Dialer>(
         return not_found("unknown api route");
     }
 
-    let Some(upstream) = state.registry.touch(&name) else {
+    let Some(upstream) = state.registry.lookup(&name) else {
         return not_found(&format!("no server registered as {name:?}"));
     };
 
@@ -414,9 +420,14 @@ async fn forward<D: Dialer>(
     request: Request<Body>,
     uri: String,
 ) -> Result<Response<Body>> {
-    let stream = dialer
-        .dial(upstream)
+    let stream = tokio::time::timeout(DIAL_TIMEOUT, dialer.dial(upstream))
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "timed out after {}s connecting to {upstream}",
+                DIAL_TIMEOUT.as_secs()
+            )
+        })?
         .with_context(|| format!("connecting to {upstream}"))?;
     forward_over(stream, request, &uri, None).await
 }
@@ -494,6 +505,54 @@ fn not_found(message: &str) -> Response<Body> {
     (StatusCode::NOT_FOUND, message.to_owned()).into_response()
 }
 
+/// How long [`serve_until_shutdown`] waits for open connections to finish
+/// after `shutdown` fires.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Serve until `shutdown` resolves, then give open connections up to
+/// [`SHUTDOWN_GRACE`] to finish before returning anyway.
+///
+/// Plain `axum::serve` graceful shutdown waits for every open connection, and
+/// that never happens while a client holds an SSE stream open (MCP clients
+/// keep one open for server-initiated messages): `serve` would never get to
+/// drain its Tailscale Service on Ctrl-C, leaving clients routed to a dead
+/// gateway, and `connect` would never exit. So `shutdown` is turned into a
+/// two-stage stop: graceful first, then hard once the grace has passed.
+///
+/// Connections abandoned by the hard stop are still running on spawned tasks;
+/// they end when the process (or runtime) does, which is what every caller is
+/// about to do.
+///
+/// `serve` builds the server around a stop signal it resolves once `shutdown`
+/// has fired, e.g.
+/// `|stop| axum::serve(listener, app).with_graceful_shutdown(async move { let _ = stop.await; })`.
+pub async fn serve_until_shutdown<S>(
+    shutdown: impl Future<Output = ()>,
+    serve: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> S,
+) -> std::io::Result<()>
+where
+    S: Future<Output = std::io::Result<()>>,
+{
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let serve = serve(stop_rx);
+    tokio::pin!(serve);
+    tokio::select! {
+        result = &mut serve => return result,
+        _ = shutdown => {}
+    }
+    let _ = stop_tx.send(());
+    match tokio::time::timeout(SHUTDOWN_GRACE, &mut serve).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(
+                grace_secs = SHUTDOWN_GRACE.as_secs(),
+                "connections still open after the shutdown grace; dropping them"
+            );
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,5 +594,128 @@ mod tests {
         );
         assert!(resolve(&[]).is_err());
         assert!(resolve(&["not-an-ip"]).is_err());
+    }
+
+    /// A dialer whose dial never completes, like one to a machine that is off.
+    #[derive(Clone)]
+    struct HangingDialer;
+
+    impl Dialer for HangingDialer {
+        type Stream = tokio::net::TcpStream;
+
+        async fn dial(&self, _addr: SocketAddr) -> Result<Self::Stream> {
+            std::future::pending().await
+        }
+    }
+
+    fn lease_expired_at(registry: &Registry, name: &str) -> Instant {
+        registry.0.read().unwrap()[name].last_seen + REGISTRY_TTL
+    }
+
+    #[test]
+    fn proxied_traffic_does_not_renew_a_route() {
+        let registry = Registry::new();
+        let peer: SocketAddr = "100.64.0.9:9000".parse().unwrap();
+        registry.upsert("demo", peer);
+
+        let expires = lease_expired_at(&registry, "demo");
+        // Sleep so that a lookup renewing the lease would move it measurably.
+        std::thread::sleep(Duration::from_millis(2));
+        // Client traffic must not keep a dead node's route alive.
+        assert_eq!(registry.lookup("demo"), Some(peer));
+        assert_eq!(registry.lookup("demo"), Some(peer));
+        assert_eq!(registry.sweep(expires), 1);
+        assert_eq!(registry.lookup("demo"), None);
+
+        // A heartbeat (re-registration) does renew it.
+        registry.upsert("demo", peer);
+        let renewed = lease_expired_at(&registry, "demo");
+        assert!(renewed > expires);
+        assert_eq!(registry.sweep(expires), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_dial_fails_with_a_gateway_timeout() {
+        let registry = Registry::new();
+        registry.upsert("gone", "100.64.0.9:9000".parse().unwrap());
+        let state = AppState {
+            registry,
+            dialer: HangingDialer,
+            peer_source: PeerSource::Socket,
+        };
+        let request = Request::builder().uri("/gone").body(Body::empty()).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let response = proxy(State(state), request).await;
+        let elapsed = started.elapsed();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(elapsed >= DIAL_TIMEOUT, "{elapsed:?}");
+        assert!(
+            elapsed < DIAL_TIMEOUT + Duration::from_secs(1),
+            "{elapsed:?}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("timed out"), "{body}");
+    }
+
+    /// Serve like `serve` and `connect` do, stopping when `trigger` fires.
+    async fn serve_test(
+        listener: tokio::net::TcpListener,
+        app: Router,
+        trigger: tokio::sync::oneshot::Receiver<()>,
+    ) -> std::io::Result<()> {
+        serve_until_shutdown(
+            async move {
+                let _ = trigger.await;
+            },
+            |stop| {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = stop.await;
+                    })
+                    .into_future()
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_an_ongoing_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // A response that starts and then never ends, like an SSE stream.
+        let app = Router::new().route(
+            "/hold",
+            get(|| async {
+                Body::from_stream(futures::stream::pending::<
+                    Result<axum::body::Bytes, std::io::Error>,
+                >())
+            }),
+        );
+        let (trigger, triggered) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(serve_test(listener, app, triggered));
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /hold HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0; 12];
+        client.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200");
+
+        let started = Instant::now();
+        trigger.send(()).unwrap();
+        serving.await.unwrap().unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < SHUTDOWN_GRACE + Duration::from_secs(1),
+            "{elapsed:?}"
+        );
     }
 }
