@@ -396,10 +396,7 @@ async fn proxy<D: Dialer>(
         return not_found(&format!("no server registered as {name:?}"));
     };
 
-    let uri = match rest.is_empty() {
-        true => "/mcp".to_owned(),
-        false => format!("/mcp/{rest}"),
-    };
+    let uri = format!("/mcp{rest}");
 
     match forward(&state.dialer, upstream, request, uri).await {
         Ok(response) => response,
@@ -476,7 +473,11 @@ where
     Ok(Response::from_parts(parts, body))
 }
 
-/// Split `/<name>/<rest>` into its first segment and the remainder.
+/// Split `/<name>/<rest>?<query>` into the first segment and the upstream
+/// path suffix: `""` or `"/<rest>"`, then any `?<query>`.
+///
+/// A query with no subpath keeps no slash, so `/name?a=1` is forwarded as
+/// `/mcp?a=1`, not `/mcp/?a=1`: stdio `connect` only routes exact `/mcp`.
 fn split_path(uri: &Uri) -> Option<(String, String)> {
     let path = uri.path().trim_start_matches('/');
     if path.is_empty() {
@@ -484,10 +485,13 @@ fn split_path(uri: &Uri) -> Option<(String, String)> {
     }
     let mut segments = path.splitn(2, '/');
     let name = segments.next()?.to_owned();
-    let rest = segments.next().unwrap_or_default();
+    let rest = match segments.next() {
+        Some(rest) => format!("/{rest}"),
+        None => String::new(),
+    };
     let rest = match uri.query() {
         Some(query) => format!("{rest}?{query}"),
-        None => rest.to_owned(),
+        None => rest,
     };
     Some((name, rest))
 }
@@ -566,6 +570,18 @@ mod tests {
     }
 
     const LOOPBACK: &str = "127.0.0.1:50000";
+
+    #[test]
+    fn split_path_builds_the_upstream_suffix() {
+        let split = |uri: &str| split_path(&uri.parse().unwrap());
+        assert_eq!(split("/name"), Some(("name".to_owned(), String::new())));
+        assert_eq!(split("/name?q=1"), Some(("name".to_owned(), "?q=1".into())));
+        assert_eq!(
+            split("/name/extra?q=1"),
+            Some(("name".to_owned(), "/extra?q=1".into()))
+        );
+        assert_eq!(split("/"), None);
+    }
 
     #[test]
     fn socket_source_ignores_forwarded_for() {

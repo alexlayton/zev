@@ -130,6 +130,20 @@ async fn preserves_subpath_and_query() {
     assert_eq!(body["query"], json!("a=1"));
 }
 
+/// `/fake?q=1` must reach the upstream as `/mcp?q=1`: stdio `connect` only
+/// routes exact `/mcp`, so a stray `/mcp/` would 404.
+#[tokio::test]
+async fn query_without_subpath_keeps_the_bare_mcp_path() {
+    let upstream = spawn_upstream().await;
+    let gateway = spawn_gateway().await;
+    register(gateway, "fake", upstream.port()).await;
+
+    let (status, body) = post_through(gateway, "/fake?q=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["path"], json!("/mcp"));
+    assert_eq!(body["query"], json!("q=1"));
+}
+
 #[tokio::test]
 async fn unknown_name_is_not_found() {
     let gateway = spawn_gateway().await;
