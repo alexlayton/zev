@@ -158,6 +158,51 @@ async fn unregister_removes_the_route() {
     register(gateway, "fake", upstream.port()).await;
 
     let response = reqwest::Client::new()
+        .delete(format!(
+            "http://{gateway}/api/register/fake?port={}",
+            upstream.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let (status, _) = post_through(gateway, "/fake").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A `connect` that is shutting down must not remove the route of a newer
+/// `connect` that has taken over the name since it registered.
+#[tokio::test]
+async fn unregister_keeps_a_newer_connects_route() {
+    let old = spawn_upstream().await;
+    let new = spawn_upstream().await;
+    let gateway = spawn_gateway().await;
+    register(gateway, "fake", old.port()).await;
+    register(gateway, "fake", new.port()).await;
+
+    let response = reqwest::Client::new()
+        .delete(format!(
+            "http://{gateway}/api/register/fake?port={}",
+            old.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let (status, _) = post_through(gateway, "/fake").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// An older `connect` sends no port, so it still removes whatever is registered.
+#[tokio::test]
+async fn unregister_without_a_port_removes_the_route() {
+    let upstream = spawn_upstream().await;
+    let gateway = spawn_gateway().await;
+    register(gateway, "fake", upstream.port()).await;
+
+    let response = reqwest::Client::new()
         .delete(format!("http://{gateway}/api/register/fake"))
         .send()
         .await
@@ -166,6 +211,45 @@ async fn unregister_removes_the_route() {
 
     let (status, _) = post_through(gateway, "/fake").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Behind `tailscale serve` the caller is identified by `X-Forwarded-For`, so a
+/// route owned by another machine survives a `DELETE` from this one.
+#[tokio::test]
+async fn unregister_from_another_machine_keeps_the_route() {
+    let upstream = spawn_upstream().await;
+    let gateway = spawn_gateway_with(PeerSource::ForwardedFor).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .put(format!("http://{gateway}/api/register"))
+        .header("x-forwarded-for", "100.64.0.9")
+        .json(&json!({ "name": "fake", "port": upstream.port() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = client
+        .delete(format!(
+            "http://{gateway}/api/register/fake?port={}",
+            upstream.port()
+        ))
+        .header("x-forwarded-for", "100.64.0.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let routes: Value = client
+        .get(format!("http://{gateway}/api/routes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(routes.as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
