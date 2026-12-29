@@ -63,7 +63,7 @@ mode leans on the host's own Tailscale install:
 
 **Both modes:**
 
-- **Registry**: in memory only, `name -> (upstream SocketAddr, last_seen)`. An entry expires 30s after its last heartbeat. Registering an existing name **overwrites** it.
+- **Registry**: in memory only, `name -> (upstream SocketAddr, last_seen)`. An entry expires 30s after its last heartbeat. Registering an existing name **overwrites** it. Only registrations renew the lease; proxied client requests don't.
 - **Internal API**:
   - `PUT /api/register` with body `{"name": "...", "port": 1234}`. Upstream = `http://<peer tailnet IP of the request>:<port>/mcp` (the socket peer, or `X-Forwarded-For` behind `tailscale serve`). Idempotent; also serves as the heartbeat.
   - `DELETE /api/register/{name}`
@@ -71,7 +71,8 @@ mode leans on the host's own Tailscale install:
 - **Proxy**: `ANY /{name}` (and `/{name}/{*rest}`) streams a reverse proxy to the upstream `/mcp`.
   - No buffering, so SSE streams work.
   - All headers pass through, including `Mcp-Session-Id`.
-  - Unknown name → 404. Upstream unreachable → 502.
+  - Unknown name → 404. Upstream unreachable → 502. A dial that hasn't
+    connected after 10s is abandoned with a 502.
 - `api` is a reserved name and can't be registered.
 
 ### `zev serve --local <addr>` (development only)
