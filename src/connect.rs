@@ -12,11 +12,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, ClientRequest,
-    CompleteRequest, CompleteRequestParams, CompleteResult, GetPromptRequestParams,
-    GetPromptResponse, Implementation, InitializeResult, ListPromptsResult,
-    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ServerResult,
+    CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig,
+    CompleteRequestParams, CompleteResult, GetPromptRequestParams, GetPromptResponse,
+    Implementation, InitializeResult, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse,
 };
 use rmcp::service::{NotificationContext, Peer, RequestContext, ServiceError};
 use rmcp::transport::TokioChildProcess;
@@ -406,101 +406,87 @@ impl ServerHandler for ProxyHandler {
     async fn list_tools(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        self.upstream
-            .list_tools(request)
-            .await
-            .map_err(into_mcp_error)
+        forward(&context, self.upstream.list_tools(request)).await
     }
 
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        self.upstream
-            .call_tool_once(request)
-            .await
-            .map_err(into_mcp_error)
+        forward(&context, self.upstream.call_tool_once(request)).await
     }
 
     async fn list_resources(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        self.upstream
-            .list_resources(request)
-            .await
-            .map_err(into_mcp_error)
+        forward(&context, self.upstream.list_resources(request)).await
     }
 
     async fn list_resource_templates(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        self.upstream
-            .list_resource_templates(request)
-            .await
-            .map_err(into_mcp_error)
+        forward(&context, self.upstream.list_resource_templates(request)).await
     }
 
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        self.upstream
-            .read_resource_once(request)
-            .await
-            .map_err(into_mcp_error)
+        forward(&context, self.upstream.read_resource_once(request)).await
     }
 
     async fn list_prompts(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
-        self.upstream
-            .list_prompts(request)
-            .await
-            .map_err(into_mcp_error)
+        forward(&context, self.upstream.list_prompts(request)).await
     }
 
     async fn get_prompt(
         &self,
         request: GetPromptRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, McpError> {
-        self.upstream
-            .get_prompt_once(request)
-            .await
-            .map_err(into_mcp_error)
+        forward(&context, self.upstream.get_prompt_once(request)).await
     }
 
     async fn complete(
         &self,
         request: CompleteRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CompleteResult, McpError> {
-        let request = ClientRequest::CompleteRequest(CompleteRequest::new(request));
-        let result = self
-            .upstream
-            .send_request(request)
-            .await
-            .map_err(into_mcp_error)?;
-        match result {
-            ServerResult::CompleteResult(result) => Ok(result),
-            _ => Err(McpError::internal_error(
-                "unexpected response from upstream",
-                None,
-            )),
-        }
+        forward(&context, self.upstream.complete(request)).await
     }
 
     async fn on_initialized(&self, _context: NotificationContext<RoleServer>) {}
+}
+
+/// Await an upstream call, abandoning it if the HTTP client cancels the
+/// request. Dropping an rmcp client call sends `notifications/cancelled` to
+/// the child, so it stops work nobody is waiting for; the shared child would
+/// otherwise keep running cancelled calls.
+async fn forward<T>(
+    context: &RequestContext<RoleServer>,
+    call: impl Future<Output = Result<T, ServiceError>>,
+) -> Result<T, McpError> {
+    tokio::select! {
+        biased;
+        result = call => result.map_err(into_mcp_error),
+        _ = context.ct.cancelled() => Err(cancelled_error()),
+    }
+}
+
+fn cancelled_error() -> McpError {
+    McpError::internal_error("request cancelled by client", None)
 }
 
 fn into_mcp_error(error: ServiceError) -> McpError {
@@ -547,6 +533,194 @@ mod tests {
             gateway_base("https://mcp.example.ts.net", None).unwrap(),
             "https://mcp.example.ts.net"
         );
+    }
+
+    /// Regression test: an HTTP client cancelling a request must reach the
+    /// shared stdio child, which otherwise keeps doing abandoned work.
+    #[tokio::test]
+    async fn client_cancellation_reaches_the_stdio_child() {
+        use std::sync::Arc;
+
+        use rmcp::model::ServerCapabilities;
+        use rmcp::service::serve_server;
+        use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService,
+        };
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        struct BlockingServer {
+            started: Arc<Notify>,
+            cancelled: Arc<Notify>,
+        }
+
+        impl ServerHandler for BlockingServer {
+            fn get_info(&self) -> InitializeResult {
+                let mut info =
+                    InitializeResult::new(ServerCapabilities::builder().enable_tools().build());
+                info.protocol_version = ProtocolVersion::default();
+                info
+            }
+
+            async fn call_tool(
+                &self,
+                _request: CallToolRequestParams,
+                context: RequestContext<RoleServer>,
+            ) -> Result<CallToolResponse, McpError> {
+                self.started.notify_one();
+                context.ct.cancelled().await;
+                self.cancelled.notify_one();
+                Err(McpError::internal_error("cancelled", None))
+            }
+        }
+
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new(Notify::new());
+        let blocking = BlockingServer {
+            started: started.clone(),
+            cancelled: cancelled.clone(),
+        };
+
+        // In-process stdio pair: `upstream` speaks to a child that blocks every
+        // tool call until it receives a cancellation.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let client_info = ClientConfig::new(
+            ClientCapabilities::default(),
+            Implementation::new("zev-test", "0"),
+        );
+        let (upstream, child) = tokio::join!(
+            client_info.serve(client_io),
+            serve_server(blocking, server_io)
+        );
+        let upstream = upstream.unwrap();
+        let child = child.unwrap();
+        let peer_info = upstream.peer_info().unwrap();
+        let mut info = InitializeResult::new(peer_info.capabilities.clone());
+        info.protocol_version = peer_info.protocol_version.clone();
+        info.server_info = peer_info
+            .server_info
+            .clone()
+            .unwrap_or_else(Implementation::from_build_env);
+        let handler = ProxyHandler {
+            upstream: upstream.peer().clone(),
+            info,
+        };
+        tokio::spawn(async move {
+            let _ = upstream.waiting().await;
+        });
+        tokio::spawn(async move {
+            let _ = child.waiting().await;
+        });
+
+        let http_cancellation = CancellationToken::new();
+        let service: StreamableHttpService<_, LocalSessionManager> = StreamableHttpService::new(
+            move || Ok(handler.clone()),
+            Default::default(),
+            StreamableHttpServerConfig::default()
+                .with_allowed_hosts(std::iter::empty::<String>())
+                .with_cancellation_token(http_cancellation.child_token()),
+        );
+        let app = Router::new().route_service(passthrough::MCP_PATH, service);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}{}", passthrough::MCP_PATH);
+
+        async fn post_mcp(
+            client: &reqwest::Client,
+            url: &str,
+            session: Option<&str>,
+            body: serde_json::Value,
+        ) -> reqwest::Response {
+            let mut request = client
+                .post(url)
+                .header("accept", "application/json, text/event-stream")
+                .json(&body);
+            if let Some(session) = session {
+                request = request.header("mcp-session-id", session);
+            }
+            request.send().await.unwrap()
+        }
+
+        let http = reqwest::Client::new();
+        let response = post_mcp(
+            &http,
+            &url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "zev-test", "version": "0" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let session = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .expect("initialize returned no session id")
+            .to_owned();
+        let _ = response.bytes().await;
+
+        let response = post_mcp(
+            &http,
+            &url,
+            Some(&session),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+        assert!(response.status().is_success());
+
+        let pending = {
+            let http = http.clone();
+            let url = url.clone();
+            let session = session.clone();
+            tokio::spawn(async move {
+                post_mcp(
+                    &http,
+                    &url,
+                    Some(&session),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 42,
+                        "method": "tools/call",
+                        "params": { "name": "wait", "arguments": {} }
+                    }),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the tool call never reached the child");
+
+        let response = post_mcp(
+            &http,
+            &url,
+            Some(&session),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 42, "reason": "test" }
+            }),
+        )
+        .await;
+        assert!(response.status().is_success());
+
+        tokio::time::timeout(Duration::from_secs(5), cancelled.notified())
+            .await
+            .expect("the child never saw the cancellation");
+        pending.abort();
+        server.abort();
     }
 
     #[test]

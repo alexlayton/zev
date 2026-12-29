@@ -100,6 +100,7 @@ zev connect --name <name> [--server mcp] [--bind <ip>] --url http://127.0.0.1:PO
   - On Windows the command runs through `cmd /c` so `npx`/`uvx`-style `.cmd` shims work.
 - Uses rmcp to initialize the child over stdio as an MCP client, then serves an rmcp **Streamable HTTP** server at `http://<bind>:<port>/mcp`.
   - Each HTTP session gets a handler that forwards to the shared child peer: tools, resources, resource templates, prompts, completion.
+  - When a client cancels a request with `notifications/cancelled`, the forwarded call is dropped, which sends `notifications/cancelled` for that request to the child, so the shared child stops work nobody is waiting for. A client in a session that only drops its connection does not cancel the request.
   - Server info and capabilities mirror the child's initialize result.
 - **`--url` (HTTP passthrough)**: instead of spawning a child, serve
   `/mcp[/rest]` as a streaming reverse proxy to an existing Streamable HTTP MCP
